@@ -112,6 +112,10 @@ on:
         description: On pull_request, upsert one PR comment per terragrunt unit with its plan changes.
         type: boolean
         default: true
+      plan_comment_no_changes:
+        description: With plan_comment, post a new comment for a unit whose plan has no changes; false still updates an existing one.
+        type: boolean
+        default: true
       plan_reachability_urls:
         description: Newline-separated URLs the plan job curls before planning; any unreachable one fails it.
         type: string
@@ -323,6 +327,7 @@ jobs:
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
           ENVIRONMENTS_DIR: ${{ inputs.environments_dir }}
           PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          COMMENT_NO_CHANGES: ${{ inputs.plan_comment_no_changes }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           TF_ENV_SECRET: ${{ secrets.tf_env }}
           VAULT_SECRETS: ${{ inputs.plan_vault_secrets }}
@@ -511,7 +516,8 @@ jobs:
           def main():
               secrets = secret_values()
               out.mkdir(parents=True, exist_ok=True)
-              units, errors, bad, failed_dirs, written = {}, {}, set(), [], []
+              units, errors, bad, failed_dirs, written, quiet = {}, {}, set(), [], [], []
+              comment_no_changes = os.environ.get("COMMENT_NO_CHANGES", "true") != "false"
               if os.environ.get("PLAN_OUTCOME") == "skipped":
                   failed_dirs = [os.path.normpath(os.path.join(workdir, d)) for d in os.environ.get("ENVIRONMENTS_DIR", "").split("\n") if d]
               for log in sorted(root.glob("*.txt"), key=lambda p: int(p.stem)):
@@ -544,13 +550,17 @@ jobs:
                   n += 1
                   mkey = os.path.normpath(os.path.join(workdir, key))
                   written.append(mkey)
+                  if r is not None and r[1] is None:
+                      quiet.append(mkey)
                   (out / f"{n}.md").write_text(comment(key, mkey, r, secrets))
                   print(f"{key}: {'plan failed' if r is None else redact(r[0], secrets)}")
-              if failed_dirs:
+              if failed_dirs or not comment_no_changes:
                   manifest = {
                       "workdir": workdir,
                       "failed_dirs": failed_dirs,
                       "keys": written,
+                      "no_changes": quiet,
+                      "comment_no_changes": comment_no_changes,
                       "failed_body": comment("@@title@@", "@@key@@", None, secrets),
                   }
                   (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -651,13 +661,15 @@ jobs:
                   key, run = parse(c.get("body"))
                   if key is not None and ours(c):
                       existing.setdefault(key, (c["id"], run))
+              quiet = set(manifest.get("no_changes", [])) if manifest and not manifest.get("comment_no_changes", True) else set()
               todo = []
               for body in bodies:
                   key = parse(body)[0]
                   if key is None:
                       continue
                   if key not in existing:
-                      todo.append(("POST", key, None, body))
+                      if key not in quiet:
+                          todo.append(("POST", key, None, body))
                   elif existing[key][1] > run_id:
                       todo.append(("SKIP", key, existing[key][0], body))
                   else:

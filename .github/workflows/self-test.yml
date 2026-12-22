@@ -418,7 +418,7 @@ jobs:
             rm -rf "$1/terraform-plan/comments"
             RUNNER_TEMP="$1" WORKING_DIRECTORY="$2" python3 -I "$script"
           }
-          mkdir -p "$RUNNER_TEMP/fixture/terraform-plan" "$RUNNER_TEMP/big/terraform-plan" "$RUNNER_TEMP/empty/terraform-plan" "$RUNNER_TEMP/broken/terraform-plan" "$RUNNER_TEMP/failed/terraform-plan" "$RUNNER_TEMP/init-failed/terraform-plan"
+          mkdir -p "$RUNNER_TEMP/fixture/terraform-plan" "$RUNNER_TEMP/big/terraform-plan" "$RUNNER_TEMP/empty/terraform-plan" "$RUNNER_TEMP/broken/terraform-plan" "$RUNNER_TEMP/failed/terraform-plan" "$RUNNER_TEMP/init-failed/terraform-plan" "$RUNNER_TEMP/quiet/terraform-plan"
           cp testdata/terraform-plan-comment/logs/* "$RUNNER_TEMP/fixture/terraform-plan/"
           TF_ENV_SECRET=$'TF_VAR_a=tf-env-s3cr3t\nTF_VAR_q=say "hi"' \
             VAULT_OUTPUTS='{"consul":"vault-out-t0ken"}' \
@@ -442,6 +442,13 @@ jobs:
             tail -n1 "$c" | grep -qxF '<sub>run [42](https://github.com/o/r/actions/runs/42) · commit 0123456</sub>' || { echo "::error::footer redacted in $c"; exit 1; }
           done
           grep -qF 'id     = "e***728b3b"' "$RUNNER_TEMP/fixture/terraform-plan/comments/7.md"
+          COMMENT_NO_CHANGES=false fmt "$RUNNER_TEMP/fixture" infra >/dev/null
+          jq -e '.comment_no_changes == false and .no_changes == ["infra/environments/au/mel1", "infra/environments/au/per1"]' "$RUNNER_TEMP/fixture/terraform-plan/comments/manifest.json"
+          echo 'STDOUT [x] tofu: No changes.' >"$RUNNER_TEMP/quiet/terraform-plan/1.txt"
+          echo . >"$RUNNER_TEMP/quiet/terraform-plan/1.dir"
+          echo 0 >"$RUNNER_TEMP/quiet/terraform-plan/1.rc"
+          COMMENT_NO_CHANGES=false fmt "$RUNNER_TEMP/quiet" .
+          jq -e '.comment_no_changes == false and .no_changes == ["x"] and .failed_dirs == [] and .keys == ["x"]' "$RUNNER_TEMP/quiet/terraform-plan/comments/manifest.json"
           printf 'environments\n' >"$RUNNER_TEMP/failed/terraform-plan/1.dir"
           echo 1 >"$RUNNER_TEMP/failed/terraform-plan/1.rc"
           echo "01:00:00.000 ERROR  Run failed: Unit 'environments/b' did not run due to a failure in 'environments/a'" >"$RUNNER_TEMP/failed/terraform-plan/1.txt"
@@ -510,7 +517,18 @@ jobs:
               ("SKIP", "w/env/c", 3, "<!-- terraform-plan:w/env/c run:42 -->\n### plan: env/c\nfailed"),
           ]
           assert got == want, got
-          print("post: bot-only match, newer run skipped, legacy marker patched, stale units under a failed dir marked failed")
+          comments = [{"id": 1, "user": bot, "body": "<!-- terraform-plan:p run:41 -->\nx"}]
+          bodies = [f"<!-- terraform-plan:{k} run:42 -->\nNo changes." for k in "pq"] + ["<!-- terraform-plan:r run:42 -->\nchanged"]
+          quiet = {"workdir": ".", "failed_dirs": [], "keys": ["p", "q", "r"], "no_changes": ["p", "q"], "comment_no_changes": False, "failed_body": ""}
+          got = [(m, k, i) for m, k, i, _ in post.actions(comments, bodies, 42, quiet)]
+          assert got == [("PATCH", "p", 1), ("POST", "r", None)], got
+          got = [(m, k, i) for m, k, i, _ in post.actions([], bodies, 42, quiet)]
+          assert got == [("POST", "r", None)], got
+          got = [(m, k, i) for m, k, i, _ in post.actions([], bodies, 42, dict(quiet, comment_no_changes=True))]
+          assert got == [("POST", "p", None), ("POST", "q", None), ("POST", "r", None)], got
+          got = [(m, k, i) for m, k, i, _ in post.actions([], bodies, 42)]
+          assert got == [("POST", "p", None), ("POST", "q", None), ("POST", "r", None)], got
+          print("post: bot-only match, newer run skipped, legacy marker patched, stale units under a failed dir marked failed, no-changes units only patched when comment_no_changes is false")
           EOF
           d="$RUNNER_TEMP/post-comments"
           mkdir -p "$d"
@@ -527,7 +545,7 @@ jobs:
           [ "$a" = "$(name testdata/terragrunt environments)" ]
           [ "$a" != "$(name testdata/terragrunt $'environments\nother')" ]
           [ "$a" != "$(name . environments)" ]
-          echo "plan comments: fixture matches expected with secrets redacted; a 1-char secret leaves marker and footer intact; list heredocs keep YAML dashes; a retried unit is not failed; control characters forge no unit or summary; a failed dir with no unit output still uploads its manifest; an init failure marks every environments_dir failed; empty and broken logs post nothing; 3000-resource plan truncated under 65536 chars; post warns and exits 0 when the API is down and notices when there is nothing to post; both jobs derive the same per-caller artifact name"
+          echo "plan comments: fixture matches expected with secrets redacted; a 1-char secret leaves marker and footer intact; list heredocs keep YAML dashes; a retried unit is not failed; control characters forge no unit or summary; a failed dir with no unit output still uploads its manifest; an init failure marks every environments_dir failed; comment_no_changes false writes a manifest listing no-changes units; empty and broken logs post nothing; 3000-resource plan truncated under 65536 chars; post warns and exits 0 when the API is down and notices when there is nothing to post; both jobs derive the same per-caller artifact name"
 
   terraform-env-rejects-bad:
     runs-on: ubuntu-latest

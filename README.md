@@ -99,7 +99,8 @@ queued, and a newer queued run replaces an older one. On a run that applies, `fm
 
 On `pull_request`, one PR comment per terragrunt unit is upserted, titled
 `plan: <environments_dir>/<unit>`: the resource changes through the `Plan:`
-line as a `diff` block, or `No changes.`. A unit whose plan errors gets
+line as a `diff` block, or `No changes.`. With `plan_comment_no_changes: false`,
+a `No changes.` unit gets no new comment, but an existing one is updated. A unit whose plan errors gets
 `Plan failed` with a link to the run log, and the job still fails; a unit
 that errors and then plans on a terragrunt retry gets its plan. If `init` (or
 any step before the plan) fails, every existing comment under an
@@ -135,6 +136,7 @@ warn and never fail the plan.
 | `plan_vault_secrets` / `apply_vault_secrets` | string | `""` | Plan / apply `hashicorp/vault-action` `secrets` mapping |
 | `plan_reachability_urls` | string | `""` | Plan only: newline-separated literal URLs (not expanded, so write the full URL, e.g. `https://vault.service.consul:8200/v1/sys/health`) that must answer with any HTTP status before planning |
 | `plan_comment` | boolean | `true` | On `pull_request`, post the plan as one PR comment per unit |
+| `plan_comment_no_changes` | boolean | `true` | With `plan_comment`, post a new comment for a unit whose plan is `No changes.`; `false` posts none but still updates that unit's existing comment, so a stale plan is not left behind |
 | `env` | string | `""` | Newline-separated `KEY=value` exported before terragrunt; keys match `^[A-Z_][A-Z0-9_]*$` or `TF_VAR_<name>`; each line needs `=`, else the run fails |
 
 Secret `tf_env` takes the same `KEY=value` lines, masked, and reaches only
