@@ -15,5 +15,10 @@
     "infra/environments/retry",
     "infra/environments/secret"
   ],
+  "no_changes": [
+    "infra/environments/au/mel1",
+    "infra/environments/au/per1"
+  ],
+  "comment_no_changes": true,
   "failed_body": "<!-- terraform-plan:@@key@@ run:42 -->\n### plan: @@title@@\n\n**Plan failed** \u2014 see [run log](https://github.com/o/r/actions/runs/42).\n\n<sub>run [42](https://github.com/o/r/actions/runs/42) \u00b7 commit 0123456</sub>\n"
 }
