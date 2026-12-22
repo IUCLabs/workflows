@@ -1,0 +1,11 @@
+06:00:01.000 STDERR [environments/retry] tofu: ╷
+06:00:01.000 STDERR [environments/retry] tofu: │ Error: Failed to load state: connection reset by peer
+06:00:01.000 STDERR [environments/retry] tofu: ╵
+06:00:01.000 STDOUT [environments/retry] tofu: OpenTofu will perform the following actions:
+06:00:01.000 STDOUT [environments/retry] tofu:
+06:00:01.000 STDOUT [environments/retry] tofu:   # terraform_data.b will be created
+06:00:01.000 STDOUT [environments/retry] tofu:   + resource "terraform_data" "b" {
+06:00:01.000 STDOUT [environments/retry] tofu:       + id = (known after apply)
+06:00:01.000 STDOUT [environments/retry] tofu:     }
+06:00:01.000 STDOUT [environments/retry] tofu:
+06:00:01.000 STDOUT [environments/retry] tofu: Plan: 1 to add, 0 to change, 0 to destroy.

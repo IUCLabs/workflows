@@ -40,6 +40,10 @@
 [0;90m01:01:49.260[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[33m╷[0m[0m[0m
 [0;90m01:01:49.260[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[33m│[0m [0m[1m[33mWarning: [0m[0m[1mDeprecated Resource[0m
 [0;90m01:01:49.260[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[33m╵[0m[0m[0m
+01:01:47.200 STDERR [per1] tofu: ╷
+01:01:47.200 STDERR [per1] tofu: │ Error: Failed to load state: connection reset by peer
+01:01:47.200 STDERR [per1] tofu: ╵
+01:01:47.200 STDOUT [per1] tofu: No changes. Your infrastructure matches the configuration.
 
 ❯❯ Run Summary  3 units  13s
    ────────────────────────────
