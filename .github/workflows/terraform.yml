@@ -1,4 +1,4 @@
-# tofu fmt, tflint, validate, a lock-free terragrunt plan, and apply on the apply event. Callers grant `contents: read` and `id-token: write`.
+# tofu fmt, tflint, validate, a lock-free terragrunt plan posted as one PR comment per unit, and apply on the apply event. Callers grant `contents: read`, `id-token: write` and `pull-requests: write`.
 name: terraform
 
 on:
@@ -108,6 +108,10 @@ on:
         description: hashicorp/vault-action `secrets` mapping for the apply job.
         type: string
         default: ""
+      plan_comment:
+        description: On pull_request, upsert one PR comment per terragrunt unit with its plan changes.
+        type: boolean
+        default: true
       plan_reachability_urls:
         description: Newline-separated URLs the plan job curls before planning; any unreachable one fails it.
         type: string
@@ -242,6 +246,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -287,19 +292,213 @@ jobs:
           terragrunt run --all --non-interactive init ${args[0]:+-- "${args[@]}"}
         env:
           INIT_ARGS: ${{ inputs.init_args }}
-      - if: ${{ !cancelled() && steps.init.outcome == 'success' }}
+      - id: plan
+        if: ${{ !cancelled() && steps.init.outcome == 'success' }}
         run: |
+          set -o pipefail
           read -ra args <<<"$PLAN_ARGS"
-          rc=0
+          logs="$RUNNER_TEMP/terraform-plan"
+          mkdir -p "$logs"
+          rc=0 n=0
           while IFS= read -r dir; do
             [ -z "$dir" ] && continue
-            terragrunt run --all --working-dir "$dir" --parallelism "$PARALLELISM" --non-interactive plan ${args[0]:+-- "${args[@]}"} || rc=1
+            n=$((n + 1))
+            printf '%s\n' "$dir" >"$logs/$n.dir"
+            terragrunt run --all --working-dir "$dir" --parallelism "$PARALLELISM" --non-interactive plan ${args[0]:+-- "${args[@]}"} 2>&1 | tee "$logs/$n.txt" || rc=1
           done <<<"$ENVIRONMENTS_DIR"
           exit $rc
         env:
           PLAN_ARGS: ${{ inputs.plan_args }}
           PARALLELISM: ${{ inputs.plan_parallelism }}
           ENVIRONMENTS_DIR: ${{ inputs.environments_dir }}
+      - name: format plan comments
+        id: plan-format
+        if: ${{ !cancelled() && inputs.plan_comment && github.event_name == 'pull_request' && steps.plan.outcome != 'skipped' }}
+        shell: python3 {0}
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          import os
+          import re
+          from pathlib import Path
+
+          ANSI = re.compile(r"(?:\x1b|\^\[)\[[0-9;?]*[A-Za-z]")
+          LINE = re.compile(r"^(?:\S+\s+)?(STDOUT|STDERR)\s+\[([^\]]+)\]\s+(?:tofu|terraform):\s?(.*)$")
+          NOISE = re.compile(r"^\S.*: (Refreshing state\.\.\.|Reading\.\.\.|Read complete after )|^\s*# \(\d+ unchanged .* hidden\)$")
+          STOP = re.compile(r"^(─{5,}|Note: You didn't use the -out option|You can apply this plan|Releasing state lock)")
+          MARK = re.compile(r"^(\s*)(-/\+|\+/-|<=|[-+~])(?=\s|$)")
+          LIMIT = 65000
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "terraform-plan"
+          out = root / "comments"
+          out.mkdir(parents=True, exist_ok=True)
+          workdir = os.path.normpath(os.environ.get("WORKING_DIRECTORY", "."))
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          footer = f"<sub>run [{os.environ['GITHUB_RUN_ID']}]({run_url}) · commit {os.environ['HEAD_SHA'][:7]}</sub>"
+
+
+          def unit_key(d, unit):
+              d = os.path.normpath(d)
+              if d == "." or unit == d or unit.startswith(d + "/"):
+                  return os.path.normpath(unit)
+              return os.path.normpath(os.path.join(d, unit))
+
+
+          def diff_line(line):
+              m = MARK.match(line)
+              mark = m.group(2) if m else None
+              if m:
+                  i = len(m.group(1))
+                  line = line[:i] + " " * len(mark) + line[i + len(mark):]
+              if line.startswith("  "):
+                  line = line[2:]
+              if mark is None:
+                  return line
+              return (mark if mark in ("+", "-") else "!") + line[1:]
+
+
+          def render(lines):
+              start = next((i + 1 for i, l in enumerate(lines) if re.match(r"^(OpenTofu|Terraform) will perform the following actions:", l)), None)
+              if start is None:
+                  start = next((i for i, l in enumerate(lines) if l == "Changes to Outputs:"), None)
+              if start is None:
+                  return ("No changes.", None) if any(l.startswith("No changes.") for l in lines) else None
+              body, summary, box, outputs = [], None, False, False
+              for l in lines[start:]:
+                  if l.startswith("╷"):
+                      box = True
+                  if box:
+                      box = not l.startswith("╵")
+                      continue
+                  if STOP.match(l):
+                      break
+                  if NOISE.match(l):
+                      continue
+                  if l == "Changes to Outputs:":
+                      outputs = True
+                  elif summary and not outputs and l.strip():
+                      break
+                  if l.startswith("Plan: "):
+                      summary = l
+                  body.append(diff_line(l))
+              if summary is None and "Changes to Outputs:" not in body:
+                  return None
+              tidy = []
+              for l in body:
+                  if l.strip() == "":
+                      if tidy and tidy[-1] != "":
+                          tidy.append("")
+                      continue
+                  if tidy and tidy[-1] != "" and (l.startswith(("# ", "Plan: ")) or l == "Changes to Outputs:"):
+                      tidy.append("")
+                  tidy.append(l)
+              while tidy and tidy[-1] == "":
+                  tidy.pop()
+              return summary or "Changes to Outputs.", tidy
+
+
+          units, failed = {}, set()
+          for log in sorted(root.glob("*.txt"), key=lambda p: int(p.stem)):
+              d = log.with_suffix(".dir").read_text().strip()
+              for raw in log.read_text(errors="replace").splitlines():
+                  m = LINE.match(ANSI.sub("", raw).rstrip())
+                  if not m:
+                      continue
+                  stream, unit, text = m.groups()
+                  key = unit_key(d, unit)
+                  if stream == "STDERR":
+                      if "Error" in text:
+                          failed.add(key)
+                      continue
+                  units.setdefault(key, []).append(text.rstrip())
+
+          n = 0
+          for key in sorted(units):
+              if key in failed:
+                  continue
+              r = render(units[key])
+              if r is None:
+                  continue
+              summary, diff = r
+              marker = f"<!-- terraform-plan:{os.path.normpath(os.path.join(workdir, key))} -->"
+              head = f"{marker}\n### plan: {key}\n\n**{summary}**\n" if diff else f"{marker}\n### plan: {key}\n\n{summary}\n"
+              if diff is None:
+                  body = f"{head}\n{footer}\n"
+              else:
+                  text = "\n".join(diff)
+                  fence = "```"
+                  while fence in text:
+                      fence += "`"
+                  note = ""
+                  overhead = len(head) + len(footer) + 300
+                  if len(text) + overhead > LIMIT:
+                      kept, size = [], overhead
+                      for l in diff:
+                          if size + len(l) + 1 > LIMIT:
+                              break
+                          kept.append(l)
+                          size += len(l) + 1
+                      text = "\n".join(kept + ["..."])
+                      note = f"\nTruncated: the full plan is in the [run log]({run_url}).\n"
+                  body = f"{head}\n<details><summary>Show plan</summary>\n\n{fence}diff\n{text}\n{fence}\n{note}</details>\n\n{footer}\n"
+              n += 1
+              (out / f"{n}.md").write_text(body)
+              print(f"{key}: {summary}")
+      - name: post plan comments
+        if: ${{ !cancelled() && steps.plan-format.outcome == 'success' }}
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}"
+          pr = os.environ["PR_NUMBER"]
+          headers = {
+              "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+              "Accept": "application/vnd.github+json",
+              "Content-Type": "application/json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
+
+          def call(method, url, body=None):
+              data = None if body is None else json.dumps({"body": body}).encode()
+              req = urllib.request.Request(url, data=data, method=method, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)
+
+
+          files = sorted((Path(os.environ["RUNNER_TEMP"]) / "terraform-plan" / "comments").glob("*.md"), key=lambda p: int(p.stem))
+          try:
+              existing, page = {}, 1
+              while True:
+                  batch = call("GET", f"{api}/issues/{pr}/comments?per_page=100&page={page}")
+                  for c in batch:
+                      marker = (c.get("body") or "").split("\n", 1)[0]
+                      if marker.startswith("<!-- terraform-plan:"):
+                          existing.setdefault(marker, c["id"])
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              for f in files:
+                  body = f.read_text()
+                  marker = body.split("\n", 1)[0]
+                  if marker in existing:
+                      c = call("PATCH", f"{api}/issues/comments/{existing[marker]}", body)
+                  else:
+                      c = call("POST", f"{api}/issues/{pr}/comments", body)
+                  print(f"{marker}: {c['html_url']}")
+          except urllib.error.HTTPError as e:
+              print(f"::warning::plan comments not posted: HTTP {e.code} {e.reason}; callers grant pull-requests: write")
+          except urllib.error.URLError as e:
+              print(f"::warning::plan comments not posted: {e.reason}")
 
   apply:
     needs: [validate]

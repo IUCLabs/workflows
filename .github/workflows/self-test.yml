@@ -290,10 +290,11 @@ jobs:
   terraform:
     uses: ./.github/workflows/terraform.yml # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ form
     if: github.event.pull_request.head.repo.fork != true && github.actor != 'dependabot[bot]'
-    # the called plan and apply jobs declare id-token: write for Vault; with no vault roles it is unused
+    # the called plan and apply jobs declare id-token: write for Vault; with no vault roles it is unused. pull-requests: write posts the plan comment
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     with:
       runs_on: ubuntu-latest
       working_directory: testdata/terragrunt
@@ -313,10 +314,12 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     with:
       runs_on: ubuntu-latest
       working_directory: testdata/terragrunt
       environments_dir: environments
+      plan_comment: false
       ca_file: ""
       env: |
         TF_VAR_greeting=from-env
@@ -329,10 +332,12 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     with:
       runs_on: ubuntu-latest
       working_directory: testdata/terragrunt
       environments_dir: environments
+      plan_comment: false
       ca_file: ""
       env: |
         TF_VAR_greeting=from-env
@@ -361,10 +366,12 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     with:
       runs_on: ubuntu-latest
       working_directory: testdata/terragrunt
       environments_dir: environments
+      plan_comment: false
       ca_file: ""
       env: |
         TF_VAR_greeting=from-env
@@ -391,6 +398,33 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+
+  terraform-plan-comment-format:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          yq 'explode(.) | .jobs.plan.steps[] | select(.name == "format plan comments") | .run' .github/workflows/terraform.yml >"$RUNNER_TEMP/format.py"
+          export GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=42 HEAD_SHA=0123456789abcdef
+          fmt() { rm -rf "$1/terraform-plan/comments"; RUNNER_TEMP="$1" WORKING_DIRECTORY="$2" python3 -I "$RUNNER_TEMP/format.py"; }
+          mkdir -p "$RUNNER_TEMP/fixture/terraform-plan" "$RUNNER_TEMP/big/terraform-plan"
+          cp testdata/terraform-plan-comment/logs/* "$RUNNER_TEMP/fixture/terraform-plan/"
+          fmt "$RUNNER_TEMP/fixture" infra
+          diff -r testdata/terraform-plan-comment/expected "$RUNNER_TEMP/fixture/terraform-plan/comments"
+          echo . >"$RUNNER_TEMP/big/terraform-plan/1.dir"
+          awk 'BEGIN { print "STDOUT [big] tofu: OpenTofu will perform the following actions:"
+            for (i = 0; i < 3000; i++) printf "STDOUT [big] tofu:   + resource \"local_file\" \"f%d\" {\nSTDOUT [big] tofu:       + content = \"%040d\"\nSTDOUT [big] tofu:     }\n", i, i
+            print "STDOUT [big] tofu: Plan: 3000 to add, 0 to change, 0 to destroy." }' >"$RUNNER_TEMP/big/terraform-plan/1.txt"
+          fmt "$RUNNER_TEMP/big" .
+          c="$RUNNER_TEMP/big/terraform-plan/comments/1.md"
+          [ "$(python3 -c 'import sys; print(len(open(sys.argv[1]).read()))' "$c")" -le 65536 ]
+          grep -q '^Truncated: the full plan is in the \[run log\](https://github.com/o/r/actions/runs/42)' "$c"
+          grep -qx '\*\*Plan: 3000 to add, 0 to change, 0 to destroy.\*\*' "$c"
+          echo "plan comments: fixture matches expected; 3000-resource plan truncated under 65536 chars"
 
   terraform-env-rejects-bad:
     runs-on: ubuntu-latest
