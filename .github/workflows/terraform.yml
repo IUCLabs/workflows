@@ -322,6 +322,7 @@ jobs:
         id: plan-format
         if: ${{ !cancelled() && inputs.plan_comment && github.event_name == 'pull_request' }}
         continue-on-error: true
+        working-directory: ${{ runner.temp }}
         shell: python3 {0}
         env:
           WORKING_DIRECTORY: ${{ inputs.working_directory }}
@@ -574,6 +575,7 @@ jobs:
       - name: plan comment artifact name
         id: artifact
         if: ${{ !cancelled() && inputs.plan_comment && github.event_name == 'pull_request' }}
+        continue-on-error: true
         working-directory: ${{ runner.temp }}
         run: &artifact-name |
           sum=$(printf '%s\n%s' "$WORKING_DIRECTORY" "$ENVIRONMENTS_DIR" | sha256sum)
@@ -604,10 +606,12 @@ jobs:
     steps:
       - name: plan comment artifact name
         id: artifact
+        continue-on-error: true
         working-directory: ${{ runner.temp }}
         run: *artifact-name
         env: *artifact-name-env
       - id: download
+        if: ${{ steps.artifact.outcome == 'success' }}
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
