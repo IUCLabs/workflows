@@ -100,12 +100,16 @@ queued, and a newer queued run replaces an older one. On a run that applies, `fm
 On `pull_request`, one PR comment per terragrunt unit is upserted, titled
 `plan: <environments_dir>/<unit>`: the resource changes through the `Plan:`
 line as a `diff` block, or `No changes.`. A unit whose plan errors gets
-`Plan failed` with a link to the run log, and the job still fails; if `init`
-fails no comment is touched. `plan` formats the comments, replacing every
+`Plan failed` with a link to the run log, and the job still fails; a unit
+that errors and then plans on a terragrunt retry gets its plan. If `init` (or
+any step before the plan) fails, every existing comment under an
+`environments_dir` gets `Plan failed`. `plan` formats the comments, replacing every
 `tf_env` value, `plan_vault_secrets` value and the Vault token with `***`,
 and hands them as an artifact to `plan-comment`, which alone holds
 `pull-requests: write` and updates only `github-actions[bot]` comments not
-written by a newer run. Comments over 65,536 characters are truncated with a
+written by a newer run. `plan-comment` jobs for one PR, `working_directory`
+and `environments_dir` run one at a time; a third run queueing cancels the
+older pending one, and the run-id check keeps the newest comment. Comments over 65,536 characters are truncated with a
 link to the run log. Without `pull-requests: write` the caller's run fails to
 start; formatting or posting errors (e.g. a fork PR's read-only token) only
 warn and never fail the plan.

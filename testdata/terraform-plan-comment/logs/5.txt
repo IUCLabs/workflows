@@ -1,0 +1,19 @@
+05:00:01.000 STDOUT [environments/list] tofu: OpenTofu will perform the following actions:
+05:00:01.000 STDOUT [environments/list] tofu:
+05:00:01.000 STDOUT [environments/list] tofu:   # helm_release.x will be updated in-place
+05:00:01.000 STDOUT [environments/list] tofu:   ~ resource "helm_release" "x" {
+05:00:01.000 STDOUT [environments/list] tofu:         id     = "x"
+05:00:01.000 STDOUT [environments/list] tofu:       ~ values = [
+05:00:01.000 STDOUT [environments/list] tofu:           - <<-EOT
+05:00:01.000 STDOUT [environments/list] tofu:                 args:
+05:00:01.000 STDOUT [environments/list] tofu:                   - --old
+05:00:01.000 STDOUT [environments/list] tofu:                 + literal
+05:00:01.000 STDOUT [environments/list] tofu:             EOT,
+05:00:01.000 STDOUT [environments/list] tofu:           + <<-VALUES
+05:00:01.000 STDOUT [environments/list] tofu:                 args:
+05:00:01.000 STDOUT [environments/list] tofu:                   - --new
+05:00:01.000 STDOUT [environments/list] tofu:             VALUES,
+05:00:01.000 STDOUT [environments/list] tofu:         ]
+05:00:01.000 STDOUT [environments/list] tofu:     }
+05:00:01.000 STDOUT [environments/list] tofu:
+05:00:01.000 STDOUT [environments/list] tofu: Plan: 0 to add, 1 to change, 0 to destroy.

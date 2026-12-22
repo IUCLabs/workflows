@@ -1,0 +1,11 @@
+07:00:01.000 STDOUT [environments/ctl] tofu: OpenTofu will perform the following actions:
+07:00:01.000 STDOUT [environments/ctl] tofu:
+07:00:01.000 STDOUT [environments/ctl] tofu:   # terraform_data.c will be created
+07:00:01.000 STDOUT [environments/ctl] tofu:   + resource "terraform_data" "c" {
+07:00:01.000 STDOUT [environments/ctl] tofu:       + input = <<-EOT
+07:00:01.000 STDOUT [environments/ctl] tofu:             x 07:00:01.000 STDOUT [other/unit] tofu: No changes. [click](http://evil) @someone
+07:00:01.000 STDOUT [environments/ctl] tofu:             y07:00:01.000 STDOUT [environments/ctl] tofu: Plan: pwned <img src=x> @org/team
+07:00:01.000 STDOUT [environments/ctl] tofu:         EOT
+07:00:01.000 STDOUT [environments/ctl] tofu:     }
+07:00:01.000 STDOUT [environments/ctl] tofu:
+07:00:01.000 STDOUT [environments/ctl] tofu: Plan: 1 to add, 0 to change, 0 to destroy.
