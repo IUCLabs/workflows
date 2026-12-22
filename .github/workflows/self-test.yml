@@ -527,7 +527,10 @@ jobs:
           [ "$a" = "$(name testdata/terragrunt environments)" ]
           [ "$a" != "$(name testdata/terragrunt $'environments\nother')" ]
           [ "$a" != "$(name . environments)" ]
-          echo "plan comments: fixture matches expected with secrets redacted; a 1-char secret leaves marker and footer intact; list heredocs keep YAML dashes; a retried unit is not failed; control characters forge no unit or summary; a failed dir with no unit output still uploads its manifest; an init failure marks every environments_dir failed; empty and broken logs post nothing; 3000-resource plan truncated under 65536 chars; post warns and exits 0 when the API is down and notices when there is nothing to post; both jobs derive the same per-caller artifact name"
+          guards=$(yq '(.jobs.plan.steps[] | select(.name == "format plan comments") | .working-directory), ((.jobs.plan.steps[], .jobs.plan-comment.steps[]) | select(.name == "plan comment artifact name") | .continue-on-error), (.jobs.plan-comment.steps[] | select(.id == "download") | .if)' "$w")
+          e='$'
+          [ "$guards" = "$e{{ runner.temp }}"$'\ntrue\ntrue\n'"$e{{ steps.artifact.outcome == 'success' }}" ]
+          echo "plan comments: fixture matches expected with secrets redacted; a 1-char secret leaves marker and footer intact; list heredocs keep YAML dashes; a retried unit is not failed; control characters forge no unit or summary; a failed dir with no unit output still uploads its manifest; an init failure marks every environments_dir failed; empty and broken logs post nothing; 3000-resource plan truncated under 65536 chars; post warns and exits 0 when the API is down and notices when there is nothing to post; both jobs derive the same per-caller artifact name; the formatter runs from runner.temp and a failed name step skips upload and download"
 
   terraform-env-rejects-bad:
     runs-on: ubuntu-latest
