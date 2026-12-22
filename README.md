@@ -84,7 +84,8 @@ Permissions: `contents: read`, `pull-requests: read` (lint only-new-issues).
 
 ### terraform.yml
 
-Permissions: `contents: read`, `id-token: write`, `pull-requests: write`. Output: `applied` (`'true'`
+Permissions: `contents: read`, `id-token: write`, `pull-requests: write`
+(only the `plan-comment` job uses it; `plan` has no write access). Output: `applied` (`'true'`
 when the apply step ran). Each job installs pinned tofu, terragrunt and tflint
 (sha256-checked), exports `env` (after the Vault login), and runs `terragrunt
 run --all` per `environments_dir` line.
@@ -96,13 +97,18 @@ needs `validate` and applies without a prior plan. On
 queued, and a newer queued run replaces an older one. On a run that applies, `fmt`,
 `tflint`, `validate` and `plan` are skipped unless `checks_on_apply` is set.
 
-On `pull_request`, `plan` upserts one PR comment per terragrunt unit, titled
+On `pull_request`, one PR comment per terragrunt unit is upserted, titled
 `plan: <environments_dir>/<unit>`: the resource changes through the `Plan:`
-line as a `diff` block, or `No changes.`. A unit whose plan errors gets no
-comment and the job still fails. Comments over 65,536 characters are
-truncated with a link to the run log. Without `pull-requests: write` the
-caller's run fails to start; a token that cannot comment (e.g. a fork PR)
-only warns.
+line as a `diff` block, or `No changes.`. A unit whose plan errors gets
+`Plan failed` with a link to the run log, and the job still fails; if `init`
+fails no comment is touched. `plan` formats the comments, replacing every
+`tf_env` value, `plan_vault_secrets` value and the Vault token with `***`,
+and hands them as an artifact to `plan-comment`, which alone holds
+`pull-requests: write` and updates only `github-actions[bot]` comments not
+written by a newer run. Comments over 65,536 characters are truncated with a
+link to the run log. Without `pull-requests: write` the caller's run fails to
+start; formatting or posting errors (e.g. a fork PR's read-only token) only
+warn and never fail the plan.
 
 | Input | Type | Default | Description |
 |---|---|---|---|
