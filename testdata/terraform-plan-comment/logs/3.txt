@@ -1,0 +1,10 @@
+[0;90m03:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/secret] [0m[0;36mtofu: [0mOpenTofu will perform the following actions:
+[0;90m03:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/secret] [0m[0;36mtofu: [0m[1m  # vault_generic_secret.this[0m will be updated in-place
+[0;90m03:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/secret] [0m[0;36mtofu: [0m  [33m~[0m resource "vault_generic_secret" "this" {
+[0;90m03:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/secret] [0m[0;36mtofu: [0m      [33m~[0m data_json = "{\"token\":\"old\"}" -> "{\"token\":\"tf-env-s3cr3t\",\"q\":\"say \\\"hi\\\"\"}"
+[0;90m03:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/secret] [0m[0;36mtofu: [0m      [33m~[0m consul     = "old" -> "vault-out-t0ken"
+[0;90m03:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/secret] [0m[0;36mtofu: [0m      [33m~[0m mapped     = "old" -> "vault-env-v4lue"
+[0;90m03:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/secret] [0m[0;36mtofu: [0m      [33m~[0m token      = "old" -> "hvs.vaulttoken"
+[0;90m03:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/secret] [0m[0;36mtofu: [0m    }
+[0;90m03:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/secret] [0m[0;36mtofu: [0m
+[0;90m03:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/secret] [0m[0;36mtofu: [0mPlan: 0 to add, 1 to change, 0 to destroy.

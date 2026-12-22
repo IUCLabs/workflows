@@ -1,0 +1,15 @@
+{
+  "workdir": "infra",
+  "failed_dirs": [
+    "infra/environments/au"
+  ],
+  "keys": [
+    "infra/environments/au/bne1",
+    "infra/environments/au/mel1",
+    "infra/environments/au/syd1",
+    "infra/environments/github/org",
+    "infra/environments/heredoc",
+    "infra/environments/secret"
+  ],
+  "failed_body": "<!-- terraform-plan:@@key@@ run:42 -->\n### plan: @@title@@\n\n**Plan failed** \u2014 see [run log](https://github.com/o/r/actions/runs/42).\n\n<sub>run [42](https://github.com/o/r/actions/runs/42) \u00b7 commit 0123456</sub>\n"
+}

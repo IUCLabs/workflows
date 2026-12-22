@@ -84,7 +84,8 @@ Permissions: `contents: read`, `pull-requests: read` (lint only-new-issues).
 
 ### terraform.yml
 
-Permissions: `contents: read`, `id-token: write`. Output: `applied` (`'true'`
+Permissions: `contents: read`, `id-token: write`, `pull-requests: write`
+(only the `plan-comment` job uses it; `plan` has no write access). Output: `applied` (`'true'`
 when the apply step ran). Each job installs pinned tofu, terragrunt and tflint
 (sha256-checked), exports `env` (after the Vault login), and runs `terragrunt
 run --all` per `environments_dir` line.
@@ -95,6 +96,19 @@ needs `validate` and applies without a prior plan. On
 `terraform-apply-<repo>`, running applies are never cancelled; at most one is
 queued, and a newer queued run replaces an older one. On a run that applies, `fmt`,
 `tflint`, `validate` and `plan` are skipped unless `checks_on_apply` is set.
+
+On `pull_request`, one PR comment per terragrunt unit is upserted, titled
+`plan: <environments_dir>/<unit>`: the resource changes through the `Plan:`
+line as a `diff` block, or `No changes.`. A unit whose plan errors gets
+`Plan failed` with a link to the run log, and the job still fails; if `init`
+fails no comment is touched. `plan` formats the comments, replacing every
+`tf_env` value, `plan_vault_secrets` value and the Vault token with `***`,
+and hands them as an artifact to `plan-comment`, which alone holds
+`pull-requests: write` and updates only `github-actions[bot]` comments not
+written by a newer run. Comments over 65,536 characters are truncated with a
+link to the run log. Without `pull-requests: write` the caller's run fails to
+start; formatting or posting errors (e.g. a fork PR's read-only token) only
+warn and never fail the plan.
 
 | Input | Type | Default | Description |
 |---|---|---|---|
@@ -116,6 +130,7 @@ queued, and a newer queued run replaces an older one. On a run that applies, `fm
 | `plan_vault_role` / `apply_vault_role` | string | `""` | Plan / apply Vault role; empty skips the login |
 | `plan_vault_secrets` / `apply_vault_secrets` | string | `""` | Plan / apply `hashicorp/vault-action` `secrets` mapping |
 | `plan_reachability_urls` | string | `""` | Plan only: newline-separated literal URLs (not expanded, so write the full URL, e.g. `https://vault.service.consul:8200/v1/sys/health`) that must answer with any HTTP status before planning |
+| `plan_comment` | boolean | `true` | On `pull_request`, post the plan as one PR comment per unit |
 | `env` | string | `""` | Newline-separated `KEY=value` exported before terragrunt; keys match `^[A-Z_][A-Z0-9_]*$` or `TF_VAR_<name>`; each line needs `=`, else the run fails |
 
 Secret `tf_env` takes the same `KEY=value` lines, masked, and reaches only
@@ -316,6 +331,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     with:
       environments_dir: environments
       # artifactapi's GitHub proxy; reachable from internal runners only, not ubuntu-latest

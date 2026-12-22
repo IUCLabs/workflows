@@ -1,0 +1,12 @@
+[0;90m02:00:00.001[0m [0;32mINFO  [0m - Unit environments/github/org
+[0;90m02:00:01.000[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu: [0m[0m[1mgithub_repository.this: Refreshing state... [id=workflows][0m[0m
+[0;90m02:00:01.050[0m [0;37mSTDERR[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu: [0m[33m╷[0m
+[0;90m02:00:01.050[0m [0;37mSTDERR[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu: [0m[33m│[0m [1m[33mWarning: [0mErrorMode is deprecated
+[0;90m02:00:01.050[0m [0;37mSTDERR[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu: [0m[33m│[0m   Error handling now follows on_failure.
+[0;90m02:00:01.050[0m [0;37mSTDERR[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu: [0m[33m╵[0m
+[0;90m02:00:01.100[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu:
+[0;90m02:00:01.100[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu: [0mChanges to Outputs:
+[0;90m02:00:01.100[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu: [0m  [32m+[0m[0m greeting = "hello"
+[0;90m02:00:01.100[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu:
+[0;90m02:00:01.100[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu: [0mYou can apply this plan to save these new output values to the OpenTofu
+[0;90m02:00:01.100[0m [0;37mSTDOUT[0m [0;38;5;66m[environments/github/org] [0m[0;36mtofu: [0mstate, without changing any real infrastructure.

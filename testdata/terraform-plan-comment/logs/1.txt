@@ -1,0 +1,47 @@
+[0;90m01:01:36.041[0m [0;32mINFO  [0m - Unit syd1
+[0;90m01:01:36.041[0m [0;32mINFO  [0m - Unit mel1
+[0;90m01:01:36.041[0m [0;32mINFO  [0m - Unit bne1
+[0;90m01:01:46.878[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[0m[1mdata.vault_kv_secret_v2.oauth2: Reading...[0m[0m
+[0;90m01:01:46.878[0m [0;37mSTDOUT[0m [0;38;5;66m[mel1] [0m[0;36mtofu: [0m[0m[1mauthentik_group.role["akR-global-admin"]: Refreshing state... [id=f3800f9c][0m[0m
+[0;90m01:01:46.879[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[0m[1mdata.vault_kv_secret_v2.oauth2: Read complete after 0s [id=kv/oauth2][0m[0m
+[0;90m01:01:46.880[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[0m[1mauthentik_group.role["akR-global-admin"]: Refreshing state... [id=f3800f9c][0m[0m
+[0;90m01:01:46.881[0m [0;37mSTDERR[0m [0;38;5;66m[bne1] [0m[0;36mtofu: [0m[31m╷[0m[0m
+[0;90m01:01:46.881[0m [0;37mSTDERR[0m [0;38;5;66m[bne1] [0m[0;36mtofu: [0m[31m│[0m [0m[1m[31mError: [0m[0m[1mInvalid reference[0m
+[0;90m01:01:46.881[0m [0;37mSTDERR[0m [0;38;5;66m[bne1] [0m[0;36mtofu: [0m[31m╵[0m[0m
+[0;90m01:01:47.100[0m [0;37mSTDOUT[0m [0;38;5;66m[mel1] [0m[0;36mtofu:
+[0;90m01:01:47.100[0m [0;37mSTDOUT[0m [0;38;5;66m[mel1] [0m[0;36mtofu: [0m[0m[1m[32mNo changes.[0m[1m Your infrastructure matches the configuration.[0m
+[0;90m01:01:47.153[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0mOpenTofu used the selected providers to generate the following execution
+[0;90m01:01:47.153[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0mplan. Resource actions are indicated with the following symbols:
+[0;90m01:01:47.153[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m  [32m+[0m create
+[0;90m01:01:47.153[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m  [33m~[0m update in-place
+[0;90m01:01:47.153[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0mOpenTofu will perform the following actions:
+[0;90m01:01:47.153[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[1m  # authentik_application.oauth2["karma"][0m will be created[0m
+[0;90m01:01:47.153[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[0m  [32m+[0m[0m resource "authentik_application" "oauth2" {[0m
+[0;90m01:01:47.153[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m      [32m+[0m[0m id                 = (known after apply)[0m
+[0;90m01:01:47.153[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m      [32m+[0m[0m name               = "karma"[0m
+[0;90m01:01:47.153[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m    }
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu:
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[1m  # authentik_group.role["akR-global-admin"][0m will be updated in-place[0m
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[0m  [33m~[0m[0m resource "authentik_group" "role" {[0m
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m        id           = "f3800f9c"[0m
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m      [33m~[0m[0m parents      = [[0m
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m          [31m-[0m[0m "c9e32dbd",[0m
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m        ] -> (known after apply)
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m        [90m# (4 unchanged attributes hidden)[0m
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m    }
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu:
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[1m  # authentik_provider_oauth2.this["karma"][0m must be [1m[31mreplaced[0m
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[0m[33m-[0m/[32m+[0m[0m resource "authentik_provider_oauth2" "this" {[0m
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m      [33m~[0m[0m client_id = "old" [33m->[0m[0m "karma" [31m# forces replacement[0m[0m
+[0;90m01:01:47.154[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m    }
+[0;90m01:01:47.155[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu:
+[0;90m01:01:47.155[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[1mPlan:[0m 1 to add, 1 to change, 1 to destroy.
+[0;90m01:01:47.155[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu:
+[0;90m01:01:49.260[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[33m╷[0m[0m[0m
+[0;90m01:01:49.260[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[33m│[0m [0m[1m[33mWarning: [0m[0m[1mDeprecated Resource[0m
+[0;90m01:01:49.260[0m [0;37mSTDOUT[0m [0;38;5;66m[syd1] [0m[0;36mtofu: [0m[33m╵[0m[0m[0m
+
+❯❯ Run Summary  3 units  13s
+   ────────────────────────────
+   Succeeded    2
+   Failed       1

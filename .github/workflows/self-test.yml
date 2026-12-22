@@ -290,10 +290,11 @@ jobs:
   terraform:
     uses: ./.github/workflows/terraform.yml # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ form
     if: github.event.pull_request.head.repo.fork != true && github.actor != 'dependabot[bot]'
-    # the called plan and apply jobs declare id-token: write for Vault; with no vault roles it is unused
+    # the called plan and apply jobs declare id-token: write for Vault; with no vault roles it is unused. The plan-comment job declares pull-requests: write to post the plan comment
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     with:
       runs_on: ubuntu-latest
       working_directory: testdata/terragrunt
@@ -313,10 +314,12 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     with:
       runs_on: ubuntu-latest
       working_directory: testdata/terragrunt
       environments_dir: environments
+      plan_comment: false
       ca_file: ""
       env: |
         TF_VAR_greeting=from-env
@@ -329,10 +332,12 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     with:
       runs_on: ubuntu-latest
       working_directory: testdata/terragrunt
       environments_dir: environments
+      plan_comment: false
       ca_file: ""
       env: |
         TF_VAR_greeting=from-env
@@ -361,10 +366,12 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      pull-requests: write
     with:
       runs_on: ubuntu-latest
       working_directory: testdata/terragrunt
       environments_dir: environments
+      plan_comment: false
       ca_file: ""
       env: |
         TF_VAR_greeting=from-env
@@ -391,6 +398,116 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+
+  terraform-plan-comment-format:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          w=.github/workflows/terraform.yml
+          script="$RUNNER_TEMP/format.py"
+          post="$RUNNER_TEMP/post.py"
+          yq 'explode(.) | .jobs.plan.steps[] | select(.name == "format plan comments") | .run' "$w" >"$script"
+          yq 'explode(.) | .jobs.plan-comment.steps[] | select(.name == "post plan comments") | .run' "$w" >"$post"
+          export GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=42 HEAD_SHA=0123456789abcdef
+          fmt() {
+            rm -rf "$1/terraform-plan/comments"
+            : >"$1/output"
+            RUNNER_TEMP="$1" WORKING_DIRECTORY="$2" GITHUB_OUTPUT="$1/output" python3 -I "$script"
+          }
+          mkdir -p "$RUNNER_TEMP/fixture/terraform-plan" "$RUNNER_TEMP/big/terraform-plan" "$RUNNER_TEMP/empty/terraform-plan" "$RUNNER_TEMP/broken/terraform-plan" "$RUNNER_TEMP/failed/terraform-plan"
+          cp testdata/terraform-plan-comment/logs/* "$RUNNER_TEMP/fixture/terraform-plan/"
+          TF_ENV_SECRET=$'TF_VAR_a=tf-env-s3cr3t\nTF_VAR_q=say "hi"' \
+            VAULT_OUTPUTS='{"consul":"vault-out-t0ken"}' \
+            VAULT_SECRETS='kv/data/x mapped | MAPPED_SECRET ;' MAPPED_SECRET=vault-env-v4lue \
+            VAULT_TOKEN=hvs.vaulttoken \
+            fmt "$RUNNER_TEMP/fixture" infra
+          diff -r testdata/terraform-plan-comment/expected "$RUNNER_TEMP/fixture/terraform-plan/comments"
+          if grep -rE 's3cr3t|t0ken|v4lue|vaulttoken|say ' "$RUNNER_TEMP/fixture/terraform-plan/comments"; then echo "::error::secret left in a plan comment"; exit 1; fi
+          grep -q '^artifact=terraform-plan-comments-[0-9a-f]\{32\}$' "$RUNNER_TEMP/fixture/output"
+          TF_ENV_SECRET='TF_VAR_flag=4' fmt "$RUNNER_TEMP/fixture" infra >/dev/null
+          for c in "$RUNNER_TEMP/fixture/terraform-plan/comments/"*.md; do
+            head -n1 "$c" | grep -qx '<!-- terraform-plan:infra/[^ ]* run:42 -->' || { echo "::error::marker redacted in $c"; exit 1; }
+            tail -n1 "$c" | grep -qxF '<sub>run [42](https://github.com/o/r/actions/runs/42) · commit 0123456</sub>' || { echo "::error::footer redacted in $c"; exit 1; }
+          done
+          grep -qF 'id     = "e***728b3b"' "$RUNNER_TEMP/fixture/terraform-plan/comments/5.md"
+          printf 'environments\n' >"$RUNNER_TEMP/failed/terraform-plan/1.dir"
+          echo 1 >"$RUNNER_TEMP/failed/terraform-plan/1.rc"
+          echo "01:00:00.000 ERROR  Run failed: Unit 'environments/b' did not run due to a failure in 'environments/a'" >"$RUNNER_TEMP/failed/terraform-plan/1.txt"
+          fmt "$RUNNER_TEMP/failed" .
+          grep -q '^artifact=' "$RUNNER_TEMP/failed/output"
+          [ "$(ls "$RUNNER_TEMP/failed/terraform-plan/comments")" = manifest.json ]
+          jq -e '.failed_dirs == ["environments"] and .keys == []' "$RUNNER_TEMP/failed/terraform-plan/comments/manifest.json"
+          fmt "$RUNNER_TEMP/empty" .
+          [ ! -s "$RUNNER_TEMP/empty/output" ] && [ -z "$(ls -A "$RUNNER_TEMP/empty/terraform-plan/comments")" ]
+          echo 'STDOUT [x] tofu: No changes.' >"$RUNNER_TEMP/broken/terraform-plan/1.txt"
+          out=$(fmt "$RUNNER_TEMP/broken" .)
+          grep -q '^::warning::plan comments not formatted: FileNotFoundError' <<<"$out"
+          [ ! -s "$RUNNER_TEMP/broken/output" ] && [ ! -e "$RUNNER_TEMP/broken/terraform-plan/comments" ]
+          echo . >"$RUNNER_TEMP/big/terraform-plan/1.dir"
+          echo 0 >"$RUNNER_TEMP/big/terraform-plan/1.rc"
+          awk 'BEGIN { print "STDOUT [big] tofu: OpenTofu will perform the following actions:"
+            for (i = 0; i < 3000; i++) printf "STDOUT [big] tofu:   + resource \"local_file\" \"f%d\" {\nSTDOUT [big] tofu:       + content = \"%040d\"\nSTDOUT [big] tofu:     }\n", i, i
+            print "STDOUT [big] tofu: Plan: 3000 to add, 0 to change, 0 to destroy." }' >"$RUNNER_TEMP/big/terraform-plan/1.txt"
+          fmt "$RUNNER_TEMP/big" .
+          c="$RUNNER_TEMP/big/terraform-plan/comments/1.md"
+          [ "$(python3 -c 'import sys; print(len(open(sys.argv[1]).read()))' "$c")" -le 65536 ]
+          grep -q '^Truncated: the full plan is in the \[run log\](https://github.com/o/r/actions/runs/42)' "$c"
+          grep -qx '\*\*Plan: 3000 to add, 0 to change, 0 to destroy.\*\*' "$c"
+          python3 -I - "$post" <<'EOF'
+          import importlib.util
+          import sys
+
+          spec = importlib.util.spec_from_file_location("post", sys.argv[1])
+          post = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(post)
+          bot = {"login": "github-actions[bot]", "type": "Bot"}
+          comments = [
+              {"id": 1, "user": {"login": "github-actions[bot]", "type": "User"}, "body": "<!-- terraform-plan:a run:1 -->\nx"},
+              {"id": 2, "user": {"login": "someone", "type": "User"}, "body": "<!-- terraform-plan:a run:1 -->\nx"},
+              {"id": 3, "user": bot, "body": "<!-- terraform-plan:a run:40 -->\nx"},
+              {"id": 4, "user": bot, "body": "<!-- terraform-plan:b run:50 -->\nx"},
+              {"id": 5, "user": bot, "body": "<!-- terraform-plan:c -->\nx"},
+              {"id": 6, "user": bot, "body": "<!-- terraform-plan:e run:42 -->\nx"},
+          ]
+          bodies = [f"<!-- terraform-plan:{k} run:42 -->\ny" for k in "abcde"] + ["no marker"]
+          got = [(m, k, i) for m, k, i, _ in post.actions(comments, bodies, 42)]
+          want = [("PATCH", "a", 3), ("SKIP", "b", 4), ("PATCH", "c", 5), ("POST", "d", None), ("PATCH", "e", 6)]
+          assert got == want, got
+          assert post.parse("<!-- terraform-plan:a run:4*** -->") == ("a", 0)
+          assert post.parse("<!-- terraform-plan:a b run:7 -->") == ("a b", 7)
+          comments = [
+              {"id": 1, "user": bot, "body": "<!-- terraform-plan:w/env/a run:41 -->\nx"},
+              {"id": 2, "user": bot, "body": "<!-- terraform-plan:w/env/b run:41 -->\nx"},
+              {"id": 3, "user": bot, "body": "<!-- terraform-plan:w/env/c run:43 -->\nx"},
+              {"id": 4, "user": bot, "body": "<!-- terraform-plan:w/other/d run:41 -->\nx"},
+              {"id": 5, "user": bot, "body": "<!-- terraform-plan:w/envx/e run:41 -->\nx"},
+          ]
+          manifest = {
+              "workdir": "w",
+              "failed_dirs": ["w/env"],
+              "keys": ["w/env/a"],
+              "failed_body": "<!-- terraform-plan:@@key@@ run:42 -->\n### plan: @@title@@\nfailed",
+          }
+          got = post.actions(comments, ["<!-- terraform-plan:w/env/a run:42 -->\ny"], 42, manifest)
+          want = [
+              ("PATCH", "w/env/a", 1, "<!-- terraform-plan:w/env/a run:42 -->\ny"),
+              ("PATCH", "w/env/b", 2, "<!-- terraform-plan:w/env/b run:42 -->\n### plan: env/b\nfailed"),
+              ("SKIP", "w/env/c", 3, "<!-- terraform-plan:w/env/c run:42 -->\n### plan: env/c\nfailed"),
+          ]
+          assert got == want, got
+          print("post: bot-only match, newer run skipped, legacy marker patched, stale units under a failed dir marked failed")
+          EOF
+          d="$RUNNER_TEMP/post-comments"
+          mkdir -p "$d"
+          cp "$RUNNER_TEMP/fixture/terraform-plan/comments/"*.md "$d/"
+          out=$(GITHUB_API_URL=http://127.0.0.1:9 GH_TOKEN=x PR_NUMBER=1 COMMENTS_DIR="$d" python3 -I "$post")
+          grep -q '^::warning::plan comments not posted:' <<<"$out"
+          echo "plan comments: fixture matches expected with secrets redacted; a 1-char secret leaves marker and footer intact; a failed dir with no unit output still uploads its manifest; empty and broken logs post nothing; 3000-resource plan truncated under 65536 chars; post warns and exits 0 when the API is down"
 
   terraform-env-rejects-bad:
     runs-on: ubuntu-latest

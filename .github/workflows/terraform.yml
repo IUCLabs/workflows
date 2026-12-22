@@ -1,4 +1,4 @@
-# tofu fmt, tflint, validate, a lock-free terragrunt plan, and apply on the apply event. Callers grant `contents: read` and `id-token: write`.
+# tofu fmt, tflint, validate, a lock-free terragrunt plan posted as one PR comment per unit, and apply on the apply event. Callers grant `contents: read`, `id-token: write` and `pull-requests: write` (plan-comment job only).
 name: terraform
 
 on:
@@ -108,6 +108,10 @@ on:
         description: hashicorp/vault-action `secrets` mapping for the apply job.
         type: string
         default: ""
+      plan_comment:
+        description: On pull_request, upsert one PR comment per terragrunt unit with its plan changes.
+        type: boolean
+        default: true
       plan_reachability_urls:
         description: Newline-separated URLs the plan job curls before planning; any unreachable one fails it.
         type: string
@@ -242,6 +246,9 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    outputs:
+      comment_artifact: ${{ steps.plan-format.outputs.artifact }}
+      comment_artifact_id: ${{ steps.plan-upload.outputs.artifact-id }}
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -264,7 +271,8 @@ jobs:
           exit $rc
         env:
           URLS: ${{ inputs.plan_reachability_urls }}
-      - if: inputs.plan_vault_role != ''
+      - id: vault
+        if: inputs.plan_vault_role != ''
         uses: hashicorp/vault-action@892a26828f195e65540a40b4768ae4571f51ebfc # v4.0.0
         with:
           url: ${{ inputs.vault_addr }}
@@ -287,19 +295,416 @@ jobs:
           terragrunt run --all --non-interactive init ${args[0]:+-- "${args[@]}"}
         env:
           INIT_ARGS: ${{ inputs.init_args }}
-      - if: ${{ !cancelled() && steps.init.outcome == 'success' }}
+      - id: plan
+        if: ${{ !cancelled() && steps.init.outcome == 'success' }}
         run: |
+          set -o pipefail
           read -ra args <<<"$PLAN_ARGS"
-          rc=0
+          logs="$RUNNER_TEMP/terraform-plan"
+          mkdir -p "$logs"
+          rc=0 n=0
           while IFS= read -r dir; do
             [ -z "$dir" ] && continue
-            terragrunt run --all --working-dir "$dir" --parallelism "$PARALLELISM" --non-interactive plan ${args[0]:+-- "${args[@]}"} || rc=1
+            n=$((n + 1))
+            printf '%s\n' "$dir" >"$logs/$n.dir"
+            dir_rc=0
+            terragrunt run --all --working-dir "$dir" --parallelism "$PARALLELISM" --non-interactive plan ${args[0]:+-- "${args[@]}"} 2>&1 | tee "$logs/$n.txt" || dir_rc=$?
+            echo "$dir_rc" >"$logs/$n.rc"
+            [ "$dir_rc" = 0 ] || rc=1
           done <<<"$ENVIRONMENTS_DIR"
           exit $rc
         env:
           PLAN_ARGS: ${{ inputs.plan_args }}
           PARALLELISM: ${{ inputs.plan_parallelism }}
           ENVIRONMENTS_DIR: ${{ inputs.environments_dir }}
+      - name: format plan comments
+        id: plan-format
+        if: ${{ !cancelled() && inputs.plan_comment && github.event_name == 'pull_request' && steps.plan.outcome != 'skipped' }}
+        continue-on-error: true
+        shell: python3 {0}
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TF_ENV_SECRET: ${{ secrets.tf_env }}
+          VAULT_SECRETS: ${{ inputs.plan_vault_secrets }}
+          VAULT_OUTPUTS: ${{ toJSON(steps.vault.outputs) }}
+        run: |
+          import json
+          import os
+          import re
+          import shutil
+          import uuid
+          from pathlib import Path
+
+          ANSI = re.compile(r"(?:\x1b|\^\[)\[[0-9;?]*[A-Za-z]")
+          LINE = re.compile(r"^(?:\S+\s+)?(STDOUT|STDERR)\s+\[([^\]]+)\]\s+(?:tofu|terraform):\s?(.*)$")
+          ERROR = re.compile(r"^│?\s*Error: ")
+          NOISE = re.compile(r"^\S.*: (Refreshing state\.\.\.|Reading\.\.\.|Read complete after )|^\s*# \(\d+ unchanged .* hidden\)$")
+          STOP = re.compile(r"^(─{5,}|Note: You didn't use the -out option|You can apply this plan|Releasing state lock)")
+          MARK = re.compile(r"^(\s*)(-/\+|\+/-|<=|[-+~])(?=\s|$)")
+          HEREDOC = re.compile(r"<<-?([A-Za-z_]\w*)(?: # .*)?$")
+          LIMIT = 65000
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "terraform-plan"
+          out = root / "comments"
+          workdir = os.path.normpath(os.environ.get("WORKING_DIRECTORY", "."))
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
+          footer = f"<sub>run [{run_id}]({run_url}) · commit {os.environ['HEAD_SHA'][:7]}</sub>"
+
+
+          def secret_values():
+              vals = [os.environ.get("VAULT_TOKEN", "")]
+              for line in os.environ.get("TF_ENV_SECRET", "").splitlines():
+                  if "=" in line:
+                      vals.append(line.split("=", 1)[1])
+              try:
+                  vals += [str(v) for v in json.loads(os.environ.get("VAULT_OUTPUTS") or "{}").values()]
+              except ValueError:
+                  pass
+              for entry in re.split(r"[;\n]", os.environ.get("VAULT_SECRETS", "")):
+                  src, _, name = entry.partition("|")
+                  name = name.strip() or (src.split() or [""])[-1]
+                  for n in {name, name.upper(), re.sub(r"\W", "_", name).upper()}:
+                      if n:
+                          vals.append(os.environ.get(n, ""))
+              found = set()
+              for v in vals:
+                  for s in (v, *v.splitlines()):
+                      once = json.dumps(s)[1:-1]
+                      for t in (s, s.strip(), once, json.dumps(once)[1:-1]):
+                          if t.strip():
+                              found.add(t)
+              return sorted(found, key=len, reverse=True)
+
+
+          def redact(text, secrets):
+              for s in secrets:
+                  text = text.replace(s, "***")
+              return text
+
+
+          def unit_key(d, unit):
+              d = os.path.normpath(d)
+              if d == "." or unit == d or unit.startswith(d + "/"):
+                  return os.path.normpath(unit)
+              return os.path.normpath(os.path.join(d, unit))
+
+
+          def heredoc_cols(lines):
+              cols, i = {}, 0
+              while i < len(lines):
+                  m = HEREDOC.search(lines[i])
+                  if not m:
+                      i += 1
+                      continue
+                  mark = MARK.match(lines[i])
+                  name = mark.end() + 1 if mark else len(lines[i]) - len(lines[i].lstrip())
+                  close = re.compile(rf"^( *){re.escape(m.group(1))}(?:\s|$)")
+                  j = next((j for j in range(i + 1, len(lines)) if (c := close.match(lines[j])) and len(c.group(1)) <= name), None)
+                  if j is None:
+                      i += 1
+                      continue
+                  col = len(close.match(lines[j]).group(1))
+                  for k in range(i + 1, j):
+                      cols[k] = col
+                  i = j + 1
+              return cols
+
+
+          def diff_line(line, col=None):
+              if col is None:
+                  m = MARK.match(line)
+                  mark = m.group(2) if m else None
+                  if m:
+                      i = len(m.group(1))
+                      line = line[:i] + " " * len(mark) + line[i + len(mark):]
+              else:
+                  mark = line[col:col + 3].strip() or None
+                  if mark:
+                      line = line[:col] + "   " + line[col + 3:]
+              if line.startswith("  "):
+                  line = line[2:]
+              if mark is None:
+                  return line
+              return (mark if mark in ("+", "-") else "!") + line[1:]
+
+
+          def render(lines):
+              start = next((i + 1 for i, l in enumerate(lines) if re.match(r"^(OpenTofu|Terraform) will perform the following actions:", l)), None)
+              if start is None:
+                  start = next((i for i, l in enumerate(lines) if l == "Changes to Outputs:"), None)
+              if start is None:
+                  return ("No changes.", None) if any(l.startswith("No changes.") for l in lines) else None
+              body, summary, box, outputs = [], None, False, False
+              lines = lines[start:]
+              cols = heredoc_cols(lines)
+              for idx, l in enumerate(lines):
+                  if idx in cols:
+                      body.append(diff_line(l, cols[idx]))
+                      continue
+                  if l.startswith("╷"):
+                      box = True
+                  if box:
+                      box = not l.startswith("╵")
+                      continue
+                  if STOP.match(l):
+                      break
+                  if NOISE.match(l):
+                      continue
+                  if l == "Changes to Outputs:":
+                      outputs = True
+                  elif summary and not outputs and l.strip():
+                      break
+                  if l.startswith("Plan: "):
+                      summary = l
+                  body.append(diff_line(l))
+              if summary is None and "Changes to Outputs:" not in body:
+                  return None
+              tidy = []
+              for l in body:
+                  if l.strip() == "":
+                      if tidy and tidy[-1] != "":
+                          tidy.append("")
+                      continue
+                  if tidy and tidy[-1] != "" and (l.startswith(("# ", "Plan: ")) or l == "Changes to Outputs:") and not (l.startswith("# ") and tidy[-1].startswith("# ")):
+                      tidy.append("")
+                  tidy.append(l)
+              while tidy and tidy[-1] == "":
+                  tidy.pop()
+              return summary or "Changes to Outputs.", tidy
+
+
+          def comment(title, key, r, secrets):
+              head = f"<!-- terraform-plan:{key} run:{run_id} -->\n### plan: {title}\n\n"
+              if r is None:
+                  return f"{head}**Plan failed** — see [run log]({run_url}).\n\n{footer}\n"
+              summary, diff = r
+              summary = redact(summary, secrets)
+              if diff is None:
+                  return f"{head}{summary}\n\n{footer}\n"
+              head += f"**{summary}**\n"
+              text = redact("\n".join(diff), secrets)
+              diff = text.split("\n")
+              fence = "```"
+              while fence in text:
+                  fence += "`"
+              note = ""
+              overhead = len(head) + len(footer) + 300
+              if len(text) + overhead > LIMIT:
+                  kept, size = [], overhead
+                  for l in diff:
+                      if size + len(l) + 1 > LIMIT:
+                          break
+                      kept.append(l)
+                      size += len(l) + 1
+                  text = "\n".join(kept + ["..."])
+                  note = f"\nTruncated: the full plan is in the [run log]({run_url}).\n"
+              return f"{head}\n<details><summary>Show plan</summary>\n\n{fence}diff\n{text}\n{fence}\n{note}</details>\n\n{footer}\n"
+
+
+          def main():
+              secrets = secret_values()
+              out.mkdir(parents=True, exist_ok=True)
+              units, failed, failed_dirs, written = {}, set(), [], []
+              for log in sorted(root.glob("*.txt"), key=lambda p: int(p.stem)):
+                  d = log.with_suffix(".dir").read_text().strip()
+                  rc = log.with_suffix(".rc")
+                  if not rc.exists() or rc.read_text().strip() != "0":
+                      failed_dirs.append(os.path.normpath(os.path.join(workdir, d)))
+                  for raw in log.read_text(errors="replace").splitlines():
+                      m = LINE.match(ANSI.sub("", raw).rstrip())
+                      if not m:
+                          continue
+                      stream, unit, text = m.groups()
+                      key = unit_key(d, unit)
+                      lines = units.setdefault(key, [])
+                      if stream == "STDERR":
+                          if ERROR.match(text):
+                              failed.add(key)
+                          continue
+                      lines.append(text.rstrip())
+              n = 0
+              for key in sorted(units):
+                  r = None if key in failed else render(units[key])
+                  if r is None and key not in failed:
+                      continue
+                  n += 1
+                  mkey = os.path.normpath(os.path.join(workdir, key))
+                  written.append(mkey)
+                  (out / f"{n}.md").write_text(comment(key, mkey, r, secrets))
+                  print(f"{key}: {'plan failed' if r is None else redact(r[0], secrets)}")
+              if failed_dirs:
+                  manifest = {
+                      "workdir": workdir,
+                      "failed_dirs": failed_dirs,
+                      "keys": written,
+                      "failed_body": comment("@@title@@", "@@key@@", None, secrets),
+                  }
+                  (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+              if (n or failed_dirs) and os.environ.get("GITHUB_OUTPUT"):
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                      f.write(f"artifact=terraform-plan-comments-{uuid.uuid4().hex}\n")
+
+
+          try:
+              main()
+          except Exception as e:
+              shutil.rmtree(out, ignore_errors=True)
+              print(f"::warning::plan comments not formatted: {type(e).__name__}: {e}")
+      - name: upload plan comments
+        id: plan-upload
+        if: ${{ !cancelled() && steps.plan-format.outputs.artifact != '' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.plan-format.outputs.artifact }}
+          path: ${{ runner.temp }}/terraform-plan/comments/
+          if-no-files-found: ignore
+          retention-days: 1
+
+  plan-comment:
+    needs: [plan]
+    concurrency:
+      group: terraform-plan-comment-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ inputs.working_directory }}-${{ toJSON(inputs.environments_dir) }}
+      cancel-in-progress: false
+    if: ${{ !cancelled() && inputs.plan_comment && github.event_name == 'pull_request' && needs.plan.outputs.comment_artifact_id != '' }}
+    runs-on: ${{ inputs.runs_on }}
+    permissions:
+      pull-requests: write
+    steps:
+      - id: download
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.plan.outputs.comment_artifact }}
+          path: ${{ runner.temp }}/terraform-plan-comments
+      - name: post plan comments
+        if: ${{ steps.download.outcome == 'success' }}
+        continue-on-error: true
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMENTS_DIR: ${{ runner.temp }}/terraform-plan-comments
+        run: |
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          MARKER = re.compile(r"^<!-- terraform-plan:(.+?)(?: run:(\S*))? -->$")
+
+
+          def parse(body):
+              m = MARKER.match((body or "").split("\n", 1)[0])
+              if not m:
+                  return None, 0
+              run = m.group(2) or ""
+              return m.group(1), int(run) if run.isdigit() else 0
+
+
+          def under(key, d):
+              return d == "." or key == d or key.startswith(d + "/")
+
+
+          def title(key, workdir):
+              return key[len(workdir) + 1:] if workdir != "." and key.startswith(workdir + "/") else key
+
+
+          def ours(c):
+              u = c.get("user") or {}
+              return u.get("login") == "github-actions[bot]" and u.get("type") == "Bot"
+
+
+          def actions(comments, bodies, run_id, manifest=None):
+              existing = {}
+              for c in comments:
+                  key, run = parse(c.get("body"))
+                  if key is not None and ours(c):
+                      existing.setdefault(key, (c["id"], run))
+              todo = []
+              for body in bodies:
+                  key = parse(body)[0]
+                  if key is None:
+                      continue
+                  if key not in existing:
+                      todo.append(("POST", key, None, body))
+                  elif existing[key][1] > run_id:
+                      todo.append(("SKIP", key, existing[key][0], body))
+                  else:
+                      todo.append(("PATCH", key, existing[key][0], body))
+              if not manifest:
+                  return todo
+              written = set(manifest["keys"])
+              for key, (cid, run) in existing.items():
+                  if key in written or not any(under(key, d) for d in manifest["failed_dirs"]):
+                      continue
+                  body = manifest["failed_body"].replace("@@key@@", key).replace("@@title@@", title(key, manifest["workdir"]))
+                  todo.append(("SKIP" if run > run_id else "PATCH", key, cid, body))
+              return todo
+
+
+          def why(e):
+              if isinstance(e, urllib.error.HTTPError):
+                  return f"HTTP {e.code} {e.reason}; callers grant pull-requests: write"
+              if isinstance(e, urllib.error.URLError):
+                  return str(e.reason)
+              return f"{type(e).__name__}: {e}"
+
+
+          def main():
+              api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}"
+              pr = os.environ["PR_NUMBER"]
+              headers = {
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+
+              def call(method, url, body=None):
+                  data = None if body is None else json.dumps({"body": body}).encode()
+                  req = urllib.request.Request(url, data=data, method=method, headers=headers)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return json.load(r)
+
+              try:
+                  d = Path(os.environ["COMMENTS_DIR"])
+                  files = sorted(d.glob("*.md"), key=lambda p: int(p.stem))
+                  bodies = [f.read_text() for f in files]
+                  manifest = json.loads((d / "manifest.json").read_text()) if (d / "manifest.json").exists() else None
+                  comments, page = [], 1
+                  while True:
+                      batch = call("GET", f"{api}/issues/{pr}/comments?per_page=100&page={page}")
+                      comments += batch
+                      if len(batch) < 100:
+                          break
+                      page += 1
+              except Exception as e:
+                  print(f"::warning::plan comments not posted: {why(e)}")
+                  return
+              for method, key, cid, body in actions(comments, bodies, int(os.environ["GITHUB_RUN_ID"]), manifest):
+                  try:
+                      if method == "SKIP":
+                          print(f"{key}: comment {cid} is from a newer run; left as is")
+                          continue
+                      if method == "PATCH":
+                          c = call("PATCH", f"{api}/issues/comments/{cid}", body)
+                      else:
+                          c = call("POST", f"{api}/issues/{pr}/comments", body)
+                      print(f"{key}: {c['html_url']}")
+                  except Exception as e:
+                      print(f"::warning::{key}: plan comment not posted: {why(e)}")
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception as e:
+                  print(f"::warning::plan comments not posted: {why(e)}")
 
   apply:
     needs: [validate]
