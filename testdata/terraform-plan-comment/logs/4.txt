@@ -1,0 +1,36 @@
+04:00:01.000 STDOUT [environments/heredoc] tofu: OpenTofu will perform the following actions:
+04:00:01.000 STDOUT [environments/heredoc] tofu:
+04:00:01.000 STDOUT [environments/heredoc] tofu:   # terraform_data.a will be updated in-place
+04:00:01.000 STDOUT [environments/heredoc] tofu:   ~ resource "terraform_data" "a" {
+04:00:01.000 STDOUT [environments/heredoc] tofu:         id     = "e4728b3b"
+04:00:01.000 STDOUT [environments/heredoc] tofu:       ~ input  = <<-EOT
+04:00:01.000 STDOUT [environments/heredoc] tofu:             items:
+04:00:01.000 STDOUT [environments/heredoc] tofu:           - - name: foo
+04:00:01.000 STDOUT [environments/heredoc] tofu:           + - name: bar
+04:00:01.000 STDOUT [environments/heredoc] tofu:             - name: keep
+04:00:01.000 STDOUT [environments/heredoc] tofu:         EOT
+04:00:01.000 STDOUT [environments/heredoc] tofu:       ~ output = <<-EOT
+04:00:01.000 STDOUT [environments/heredoc] tofu:             items:
+04:00:01.000 STDOUT [environments/heredoc] tofu:             - name: foo
+04:00:01.000 STDOUT [environments/heredoc] tofu:             - name: keep
+04:00:01.000 STDOUT [environments/heredoc] tofu:         EOT -> (known after apply)
+04:00:01.000 STDOUT [environments/heredoc] tofu:     }
+04:00:01.000 STDOUT [environments/heredoc] tofu:
+04:00:01.000 STDOUT [environments/heredoc] tofu:   # terraform_data.b will be created
+04:00:01.000 STDOUT [environments/heredoc] tofu:   + resource "terraform_data" "b" {
+04:00:01.000 STDOUT [environments/heredoc] tofu:       + id     = (known after apply)
+04:00:01.000 STDOUT [environments/heredoc] tofu:       + input  = <<-EOT
+04:00:01.000 STDOUT [environments/heredoc] tofu:             items:
+04:00:01.000 STDOUT [environments/heredoc] tofu:             - name: foo
+04:00:01.000 STDOUT [environments/heredoc] tofu:               - x
+04:00:01.000 STDOUT [environments/heredoc] tofu:         EOT
+04:00:01.000 STDOUT [environments/heredoc] tofu:       + output = (known after apply)
+04:00:01.000 STDOUT [environments/heredoc] tofu:     }
+04:00:01.000 STDOUT [environments/heredoc] tofu:
+04:00:01.000 STDOUT [environments/heredoc] tofu:   # terraform_data.old will be destroyed
+04:00:01.000 STDOUT [environments/heredoc] tofu:   # (because terraform_data.old is not in configuration)
+04:00:01.000 STDOUT [environments/heredoc] tofu:   - resource "terraform_data" "old" {
+04:00:01.000 STDOUT [environments/heredoc] tofu:       - id = "f00" -> null
+04:00:01.000 STDOUT [environments/heredoc] tofu:     }
+04:00:01.000 STDOUT [environments/heredoc] tofu:
+04:00:01.000 STDOUT [environments/heredoc] tofu: Plan: 1 to add, 1 to change, 1 to destroy.

@@ -307,7 +307,10 @@ jobs:
             [ -z "$dir" ] && continue
             n=$((n + 1))
             printf '%s\n' "$dir" >"$logs/$n.dir"
-            terragrunt run --all --working-dir "$dir" --parallelism "$PARALLELISM" --non-interactive plan ${args[0]:+-- "${args[@]}"} 2>&1 | tee "$logs/$n.txt" || rc=1
+            dir_rc=0
+            terragrunt run --all --working-dir "$dir" --parallelism "$PARALLELISM" --non-interactive plan ${args[0]:+-- "${args[@]}"} 2>&1 | tee "$logs/$n.txt" || dir_rc=$?
+            echo "$dir_rc" >"$logs/$n.rc"
+            [ "$dir_rc" = 0 ] || rc=1
           done <<<"$ENVIRONMENTS_DIR"
           exit $rc
         env:
@@ -339,6 +342,7 @@ jobs:
           NOISE = re.compile(r"^\S.*: (Refreshing state\.\.\.|Reading\.\.\.|Read complete after )|^\s*# \(\d+ unchanged .* hidden\)$")
           STOP = re.compile(r"^(─{5,}|Note: You didn't use the -out option|You can apply this plan|Releasing state lock)")
           MARK = re.compile(r"^(\s*)(-/\+|\+/-|<=|[-+~])(?=\s|$)")
+          HEREDOC = re.compile(r"<<-?([A-Za-z_]\w*)(?: # .*)?$")
           LIMIT = 65000
 
           root = Path(os.environ["RUNNER_TEMP"]) / "terraform-plan"
@@ -387,12 +391,38 @@ jobs:
               return os.path.normpath(os.path.join(d, unit))
 
 
-          def diff_line(line):
-              m = MARK.match(line)
-              mark = m.group(2) if m else None
-              if m:
-                  i = len(m.group(1))
-                  line = line[:i] + " " * len(mark) + line[i + len(mark):]
+          def heredoc_cols(lines):
+              cols, i = {}, 0
+              while i < len(lines):
+                  m = HEREDOC.search(lines[i])
+                  if not m:
+                      i += 1
+                      continue
+                  mark = MARK.match(lines[i])
+                  name = mark.end() + 1 if mark else len(lines[i]) - len(lines[i].lstrip())
+                  close = re.compile(rf"^( *){re.escape(m.group(1))}(?:\s|$)")
+                  j = next((j for j in range(i + 1, len(lines)) if (c := close.match(lines[j])) and len(c.group(1)) <= name), None)
+                  if j is None:
+                      i += 1
+                      continue
+                  col = len(close.match(lines[j]).group(1))
+                  for k in range(i + 1, j):
+                      cols[k] = col
+                  i = j + 1
+              return cols
+
+
+          def diff_line(line, col=None):
+              if col is None:
+                  m = MARK.match(line)
+                  mark = m.group(2) if m else None
+                  if m:
+                      i = len(m.group(1))
+                      line = line[:i] + " " * len(mark) + line[i + len(mark):]
+              else:
+                  mark = line[col:col + 3].strip() or None
+                  if mark:
+                      line = line[:col] + "   " + line[col + 3:]
               if line.startswith("  "):
                   line = line[2:]
               if mark is None:
@@ -407,7 +437,12 @@ jobs:
               if start is None:
                   return ("No changes.", None) if any(l.startswith("No changes.") for l in lines) else None
               body, summary, box, outputs = [], None, False, False
-              for l in lines[start:]:
+              lines = lines[start:]
+              cols = heredoc_cols(lines)
+              for idx, l in enumerate(lines):
+                  if idx in cols:
+                      body.append(diff_line(l, cols[idx]))
+                      continue
                   if l.startswith("╷"):
                       box = True
                   if box:
@@ -432,7 +467,7 @@ jobs:
                       if tidy and tidy[-1] != "":
                           tidy.append("")
                       continue
-                  if tidy and tidy[-1] != "" and (l.startswith(("# ", "Plan: ")) or l == "Changes to Outputs:"):
+                  if tidy and tidy[-1] != "" and (l.startswith(("# ", "Plan: ")) or l == "Changes to Outputs:") and not (l.startswith("# ") and tidy[-1].startswith("# ")):
                       tidy.append("")
                   tidy.append(l)
               while tidy and tidy[-1] == "":
@@ -440,15 +475,17 @@ jobs:
               return summary or "Changes to Outputs.", tidy
 
 
-          def comment(key, r):
-              marker = f"<!-- terraform-plan:{os.path.normpath(os.path.join(workdir, key))} run:{run_id} -->"
+          def comment(title, key, r, secrets):
+              head = f"<!-- terraform-plan:{key} run:{run_id} -->\n### plan: {title}\n\n"
               if r is None:
-                  return f"{marker}\n### plan: {key}\n\n**Plan failed** — see [run log]({run_url}).\n\n{footer}\n"
+                  return f"{head}**Plan failed** — see [run log]({run_url}).\n\n{footer}\n"
               summary, diff = r
+              summary = redact(summary, secrets)
               if diff is None:
-                  return f"{marker}\n### plan: {key}\n\n{summary}\n\n{footer}\n"
-              head = f"{marker}\n### plan: {key}\n\n**{summary}**\n"
-              text = "\n".join(diff)
+                  return f"{head}{summary}\n\n{footer}\n"
+              head += f"**{summary}**\n"
+              text = redact("\n".join(diff), secrets)
+              diff = text.split("\n")
               fence = "```"
               while fence in text:
                   fence += "`"
@@ -469,9 +506,12 @@ jobs:
           def main():
               secrets = secret_values()
               out.mkdir(parents=True, exist_ok=True)
-              units, failed = {}, set()
+              units, failed, failed_dirs, written = {}, set(), [], []
               for log in sorted(root.glob("*.txt"), key=lambda p: int(p.stem)):
                   d = log.with_suffix(".dir").read_text().strip()
+                  rc = log.with_suffix(".rc")
+                  if not rc.exists() or rc.read_text().strip() != "0":
+                      failed_dirs.append(os.path.normpath(os.path.join(workdir, d)))
                   for raw in log.read_text(errors="replace").splitlines():
                       m = LINE.match(ANSI.sub("", raw).rstrip())
                       if not m:
@@ -490,9 +530,19 @@ jobs:
                   if r is None and key not in failed:
                       continue
                   n += 1
-                  (out / f"{n}.md").write_text(redact(comment(key, r), secrets))
-                  print(redact(f"{key}: {'plan failed' if r is None else r[0]}", secrets))
-              if n and os.environ.get("GITHUB_OUTPUT"):
+                  mkey = os.path.normpath(os.path.join(workdir, key))
+                  written.append(mkey)
+                  (out / f"{n}.md").write_text(comment(key, mkey, r, secrets))
+                  print(f"{key}: {'plan failed' if r is None else redact(r[0], secrets)}")
+              if failed_dirs:
+                  manifest = {
+                      "workdir": workdir,
+                      "failed_dirs": failed_dirs,
+                      "keys": written,
+                      "failed_body": comment("@@title@@", "@@key@@", None, secrets),
+                  }
+                  (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+              if (n or failed_dirs) and os.environ.get("GITHUB_OUTPUT"):
                   with open(os.environ["GITHUB_OUTPUT"], "a") as f:
                       f.write(f"artifact=terraform-plan-comments-{uuid.uuid4().hex}\n")
 
@@ -509,12 +559,15 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.plan-format.outputs.artifact }}
-          path: ${{ runner.temp }}/terraform-plan/comments/*.md
+          path: ${{ runner.temp }}/terraform-plan/comments/
           if-no-files-found: ignore
           retention-days: 1
 
   plan-comment:
     needs: [plan]
+    concurrency:
+      group: terraform-plan-comment-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ inputs.working_directory }}-${{ toJSON(inputs.environments_dir) }}
+      cancel-in-progress: false
     if: ${{ !cancelled() && inputs.plan_comment && github.event_name == 'pull_request' && needs.plan.outputs.comment_artifact_id != '' }}
     runs-on: ${{ inputs.runs_on }}
     permissions:
@@ -542,12 +595,23 @@ jobs:
           import urllib.request
           from pathlib import Path
 
-          MARKER = re.compile(r"^<!-- terraform-plan:(.+?)(?: run:(\d+))? -->$")
+          MARKER = re.compile(r"^<!-- terraform-plan:(.+?)(?: run:(\S*))? -->$")
 
 
           def parse(body):
               m = MARKER.match((body or "").split("\n", 1)[0])
-              return (m.group(1), int(m.group(2) or 0)) if m else (None, 0)
+              if not m:
+                  return None, 0
+              run = m.group(2) or ""
+              return m.group(1), int(run) if run.isdigit() else 0
+
+
+          def under(key, d):
+              return d == "." or key == d or key.startswith(d + "/")
+
+
+          def title(key, workdir):
+              return key[len(workdir) + 1:] if workdir != "." and key.startswith(workdir + "/") else key
 
 
           def ours(c):
@@ -555,7 +619,7 @@ jobs:
               return u.get("login") == "github-actions[bot]" and u.get("type") == "Bot"
 
 
-          def actions(comments, bodies, run_id):
+          def actions(comments, bodies, run_id, manifest=None):
               existing = {}
               for c in comments:
                   key, run = parse(c.get("body"))
@@ -572,6 +636,14 @@ jobs:
                       todo.append(("SKIP", key, existing[key][0], body))
                   else:
                       todo.append(("PATCH", key, existing[key][0], body))
+              if not manifest:
+                  return todo
+              written = set(manifest["keys"])
+              for key, (cid, run) in existing.items():
+                  if key in written or not any(under(key, d) for d in manifest["failed_dirs"]):
+                      continue
+                  body = manifest["failed_body"].replace("@@key@@", key).replace("@@title@@", title(key, manifest["workdir"]))
+                  todo.append(("SKIP" if run > run_id else "PATCH", key, cid, body))
               return todo
 
 
@@ -600,8 +672,10 @@ jobs:
                       return json.load(r)
 
               try:
-                  files = sorted(Path(os.environ["COMMENTS_DIR"]).glob("*.md"), key=lambda p: int(p.stem))
+                  d = Path(os.environ["COMMENTS_DIR"])
+                  files = sorted(d.glob("*.md"), key=lambda p: int(p.stem))
                   bodies = [f.read_text() for f in files]
+                  manifest = json.loads((d / "manifest.json").read_text()) if (d / "manifest.json").exists() else None
                   comments, page = [], 1
                   while True:
                       batch = call("GET", f"{api}/issues/{pr}/comments?per_page=100&page={page}")
@@ -612,7 +686,7 @@ jobs:
               except Exception as e:
                   print(f"::warning::plan comments not posted: {why(e)}")
                   return
-              for method, key, cid, body in actions(comments, bodies, int(os.environ["GITHUB_RUN_ID"])):
+              for method, key, cid, body in actions(comments, bodies, int(os.environ["GITHUB_RUN_ID"]), manifest):
                   try:
                       if method == "SKIP":
                           print(f"{key}: comment {cid} is from a newer run; left as is")
