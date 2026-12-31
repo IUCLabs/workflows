@@ -1,0 +1,6 @@
+apiVersion: core/v1
+kind: ConfigMap
+metadata:
+  name: shared
+data:
+  from: core/v1

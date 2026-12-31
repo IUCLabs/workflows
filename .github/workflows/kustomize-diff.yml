@@ -13,7 +13,7 @@ on:
         type: string
         default: .
       roots:
-        description: Newline-separated dirs, relative to working_directory, searched recursively; every dir holding a kustomization.yaml is a root.
+        description: Newline-separated dirs, relative to working_directory, searched recursively; every dir holding a kustomization.yaml, kustomization.yml or Kustomization is a root.
         type: string
         default: .
       base_working_directory:
@@ -76,6 +76,10 @@ on:
         description: On pull_request, upsert one PR comment with the diff.
         type: boolean
         default: true
+    outputs:
+      status:
+        description: changed, unchanged, failed (only roots that fail on both sides) or incomplete; empty when the diff was not formatted.
+        value: ${{ jobs.render.outputs.status }}
 
 permissions: {}
 
@@ -85,6 +89,8 @@ jobs:
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
       contents: read
+    outputs:
+      status: ${{ steps.format.outputs.status }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -153,6 +159,7 @@ jobs:
           ROOTS: ${{ inputs.roots }}
       - name: render
         continue-on-error: true
+        shell: bash
         run: |
           export LC_ALL=C OUT="$RUNNER_TEMP/kustomize-diff"
           mkdir -p "$OUT/roots"
@@ -165,35 +172,102 @@ jobs:
             BASE_TREE="$OUT/empty-base"
             mkdir -p "$BASE_TREE"
           fi
-          printf '%s' "$HEAD_TREE" >"$OUT/head.tree"
-          printf '%s' "$BASE_TREE" >"$OUT/base.tree"
           # a per-run salt keeps Secret hashes comparable within the run but not guessable from the comment
           SALT=${SECRET_SALT:-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')}
-          SPLIT=$(cat <<'EOF'
-          [((.apiVersion // "") | sub("/?[^/]*$"; "") | select(. != "")) // "core", ((select(has("kind")) | .kind) // ""), ((.metadata | select(has("namespace")) | .namespace) // ""), ((.metadata | select(has("name")) | .name) // "")] | join("_") | sub("[^A-Za-z0-9._-]"; "-") + ".yaml"
+          # <group>_<version>_<kind>_<namespace>_<name>.yaml, each field percent-encoded outside [A-Za-z0-9.-]; split_docs fails a root whose names still collide
+          NAME=$(cat <<'EOF'
+          ((select(has("apiVersion")) | .apiVersion) // "" | tostring) as $v | [($v | sub("/?[^/]*$"; "")), ($v | sub("^.*/"; "")), ((select(has("kind")) | .kind) // ""), ((select(has("metadata")) | .metadata | select(has("namespace")) | .namespace) // ""), ((select(has("metadata")) | .metadata | select(has("name")) | .name) // "")] | map(tostring | @uri | sub("_"; "%5F") | sub("~"; "%7E") | sub("[+]"; "%20")) | join("_")
           EOF
           )
-          export HEAD_TREE BASE_TREE SALT SPLIT ENABLE_HELM HELM_KUBE_VERSION ROOT_TIMEOUT
+          # a name over 200 bytes is written as ~long-<index>.yaml, then renamed to its first 180 bytes and a hash of the whole name
+          SPLIT=$(cat <<'EOF'
+          (document_index | tostring) as $i | (@NAME@) as $n | ([$n, "~long-" + $i] | .[[$n | select(length > 195)] | length]) + ".yaml"
+          EOF
+          )
+          SPLIT=${SPLIT/@NAME@/"$NAME"}
+          export HEAD_TREE BASE_TREE SALT NAME SPLIT ENABLE_HELM HELM_KUBE_VERSION ROOT_TIMEOUT
+
+          trim() {
+            sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s#(.)/+$#\1#' <<<"$1"
+          }
+
+          safe() {
+            printf '%s' "${1//[^A-Za-z0-9._\/@+=,:~ -]/_}"
+          }
 
           list() {
             local r
             while IFS= read -r r; do
-              r=$(sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s#(.)/+$#\1#' <<<"$r")
-              [ -n "$r" ] && [ -d "$1/$r" ] || continue
-              env -C "$1" find "$r" -name .git -prune -o -name kustomization.yaml -type f -printf '%h\0'
+              r=$(trim "$r")
+              if [ -z "$r" ] || [ ! -d "$1/$r" ]; then continue; fi
+              env -C "$1" find "$r" -name .git -prune -o -type f \( -name kustomization.yaml -o -name kustomization.yml -o -name Kustomization \) -printf '%h\0'
             done <<<"$ROOTS"
           }
 
+          has_kustomization() {
+            [ -f "$1/kustomization.yaml" ] || [ -f "$1/kustomization.yml" ] || [ -f "$1/Kustomization" ]
+          }
+
+          # fails closed: a data or stringData that is not a map, or still holds a value that is not a hash after masking, is replaced whole
           mask() {
-            local f field kb vb k h
-            for f in "$1"/core_Secret_*.yaml; do
+            local f b kind field t e kb vb h n whole ok a=kubectl.kubernetes.io/last-applied-configuration
+            for f in "$1"/*.yaml; do
               [ -e "$f" ] || continue
-              while read -r field kb vb; do
-                k=$(base64 -d <<<"$kb")
-                h=$(printf '%s%s' "$SALT" "$vb" | sha256sum)
-                F=$field K=$k H="sha256:${h:0:12}" yq -i '.[strenv(F)][strenv(K)] = strenv(H)' "$f" || return 1
-              done < <(yq '(.data // {} | to_entries | .[] | "data " + (.key | @base64) + " " + (.value | tostring | @base64)), (.stringData // {} | to_entries | .[] | "stringData " + (.key | @base64) + " " + (.value | tostring | @base64))' "$f")
+              b=${f##*/}
+              if [ "${#b}" -gt 190 ]; then
+                kind=$(yq '.kind' "$f" 2>/dev/null) || { echo "masking $b failed"; return 1; }
+              else
+                IFS=_ read -r _ _ kind _ <<<"$b"
+              fi
+              [ "$kind" = Secret ] || continue
+              t=$(A=$a yq '.metadata.annotations[strenv(A)] | tag' "$f" 2>/dev/null) || { echo "masking $b failed"; return 1; }
+              if [ "$t" != '!!null' ]; then
+                h=$({ printf '%s' "$SALT"; A=$a yq '.metadata.annotations[strenv(A)]' "$f" 2>/dev/null; } | sha256sum)
+                A=$a H="masked: sha256:${h:0:12}" yq -i '.metadata.annotations[strenv(A)] = strenv(H)' "$f" 2>/dev/null || { echo "masking $b failed"; return 1; }
+              fi
+              for field in data stringData; do
+                t=$(F=$field yq '.[strenv(F)] | tag' "$f" 2>/dev/null) || { echo "masking $b failed"; return 1; }
+                [ "$t" != '!!null' ] || continue
+                whole=$({ printf '%s' "$SALT"; F=$field yq -o=json -I0 '.[strenv(F)]' "$f" 2>/dev/null; } | sha256sum)
+                ok=false
+                if [ "$t" = '!!map' ] && e=$(F=$field yq '.[strenv(F)] | to_entries | .[] | "k" + (.key | @base64) + " v" + (.value | tostring | @base64)' "$f" 2>/dev/null); then
+                  ok=true
+                  while read -r kb vb; do
+                    [ -n "$kb" ] || continue
+                    h=$(printf '%s%s' "$SALT" "${vb#v}" | sha256sum)
+                    F=$field KB=${kb#k} H="sha256:${h:0:12}" yq -i '.[strenv(F)][strenv(KB) | @base64d] = strenv(H)' "$f" 2>/dev/null || { ok=false; break; }
+                  done <<<"$e"
+                  # a key yq cannot address (a trailing newline, a duplicate, a non-string key) leaves its value behind
+                  if [ "$ok" = true ]; then
+                    e=$(F=$field yq '(.[strenv(F)] | tag) + " " + (.[strenv(F)] | length | tostring) + " " + ([.[strenv(F)][] | select(tag == "!!str") | select(test("^sha256:[0-9a-f]{12}$"))] | length | tostring)' "$f" 2>/dev/null) || e=
+                    read -r t n h <<<"$e"
+                    if [ "$t" != '!!map' ] || [ -z "$n" ] || [ "$n" != "$h" ]; then ok=false; fi
+                  fi
+                fi
+                if [ "$ok" != true ]; then
+                  F=$field H="masked, not a map: sha256:${whole:0:12}" yq -i '.[strenv(F)] = strenv(H)' "$f" 2>/dev/null || { echo "masking $b failed"; return 1; }
+                fi
+              done
             done
+          }
+
+          split_docs() {
+            local s="$1" docs files f n h
+            [ -s "$s.yaml" ] || return 0
+            env -C "$s" yq -N -s "$SPLIT" "$s.yaml" || return 1
+            for f in "$s"/~long-*.yaml; do
+              [ -e "$f" ] || continue
+              n=$(yq -N "$NAME" "$f") || return 1
+              h=$(printf '%s' "$n" | sha256sum)
+              mv -f "$f" "$s/${n:0:180}_${h:0:12}.yaml"
+            done
+            docs=$(yq -N document_index "$s.yaml" | wc -l) || return 1
+            files=$(find "$s" -mindepth 1 -maxdepth 1 -name '*.yaml' | wc -l)
+            if [ "$docs" != "$files" ]; then
+              echo "$docs resources split into $files files: resource file names collide"
+              return 1
+            fi
+            mask "$s"
           }
 
           render() {
@@ -203,7 +277,7 @@ jobs:
             mkdir -p "$d/$side"
             if [ -z "$tree" ]; then
               echo "base revision unavailable" >"$d/$side.err"
-            elif [ ! -f "$tree/$root/kustomization.yaml" ]; then
+            elif ! has_kustomization "$tree/$root"; then
               echo absent >"$d/$side.rc"
               return 0
             else
@@ -217,12 +291,17 @@ jobs:
                 [ $? != 124 ] || echo "kustomize build timed out after $ROOT_TIMEOUT" >>"$d/$side.err"
               done
             fi
-            if [ "$rc" = 0 ] && ! { env -C "$d/$side" yq -N -s "$SPLIT" "$d/$side.yaml" && mask "$d/$side"; } 2>>"$d/$side.err"; then rc=1; fi
+            if [ "$rc" = 0 ] && ! split_docs "$d/$side" >>"$d/$side.err" 2>&1; then rc=1; fi
             if [ "$rc" != 0 ]; then find "$d/$side" -mindepth 1 -delete; fi
             echo "$rc" >"$d/$side.rc"
           }
-          export -f mask render
+          export -f has_kustomization mask split_docs render
 
+          while IFS= read -r r; do
+            r=$(trim "$r")
+            [ -n "$r" ] || continue
+            [ -d "$HEAD_TREE/$r" ] || { [ -n "$BASE_TREE" ] && [ -d "$BASE_TREE/$r" ]; } || echo "::warning::roots line '$(safe "$r")' matches no directory on either side"
+          done <<<"$ROOTS"
           n=0
           while IFS= read -r -d '' r; do
             n=$((n + 1))
@@ -231,13 +310,24 @@ jobs:
           done < <({ if [ -n "$BASE_TREE" ]; then list "$BASE_TREE"; fi; list "$HEAD_TREE"; } | sed -z 's#^\./##' | sort -zu)
           echo "$n roots"
           for ((i = 1; i <= n; i++)); do printf '%s\0base\0%s\0head\0' "$i" "$i"; done | xargs -0 -r -n2 -P "$PARALLELISM" bash -c 'render "$@"' _
+          # stderr goes only to this log, between stop-commands so it cannot issue workflow commands; the comment never quotes it
+          tok=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
           for ((i = 1; i <= n; i++)); do
             d="$OUT/roots/$i"
+            for side in base head; do
+              [ -s "$d/$side.err" ] || continue
+              echo "::group::$(safe "$(<"$d/root")"): $side render stderr"
+              echo "::stop-commands::$tok"
+              cat "$d/$side.err"
+              printf '\n::%s::\n::endgroup::\n' "$tok"
+            done
             [ "$(<"$d/head.rc")" != 1 ] || continue
             rc=0
             env -C "$d" diff -ruN base head >"$d/diff" || rc=$?
-            [ "$rc" -le 1 ] || echo "::warning::diff failed for $(<"$d/root")"
+            [ "$rc" -le 1 ] || echo "::warning::diff failed for $(safe "$(<"$d/root")")"
           done
+          # written last: format reports an incomplete render when this is missing
+          echo "$n" >"$OUT/complete"
         env:
           HEAD_DIR: ${{ github.workspace }}/${{ inputs.working_directory }}
           BASE_DIR: ${{ steps.base.outputs.tree }}
@@ -247,6 +337,7 @@ jobs:
           PARALLELISM: ${{ inputs.parallelism }}
           ROOT_TIMEOUT: 5m
       - name: format kustomize diff
+        id: format
         continue-on-error: true
         working-directory: ${{ runner.temp }}
         shell: python3 {0}
@@ -263,8 +354,9 @@ jobs:
           from pathlib import Path
 
           LIMIT = 65000
-          TAIL = 20
           UNSAFE = re.compile(r"[^A-Za-z0-9._/@+=,:~ -]")
+          SEE_LOG = " — see the `render` job log"
+          RCS = ("0", "1", "absent")
 
           root = Path(os.environ["RUNNER_TEMP"]) / "kustomize-diff"
           out = root / "comment"
@@ -303,13 +395,6 @@ jobs:
               return "\n".join(lines).rstrip("\n")
 
 
-          def tail(err, trees):
-              for t in trees:
-                  if t:
-                      err = err.replace(t + "/", "")
-              return "\n".join(l[:500] for l in err.rstrip("\n").split("\n")[-TAIL:]) or "(no output)"
-
-
           def counts(d):
               base = {p.name: p.read_bytes() for p in (d / "base").glob("*.yaml")}
               head = {p.name: p.read_bytes() for p in (d / "head").glob("*.yaml")}
@@ -318,45 +403,62 @@ jobs:
 
 
           def main():
-              trees = [read(root / "base.tree"), read(root / "head.tree")]
               out.mkdir(parents=True, exist_ok=True)
               rows, details, diffs = [], [], []
-              unchanged = failed = 0
-              for d in sorted((p for p in (root / "roots").iterdir() if p.is_dir()), key=lambda p: int(p.name)):
+              unchanged = failed = both = 0
+              dirs = sorted((p for p in (root / "roots").iterdir() if p.is_dir()), key=lambda p: int(p.name)) if (root / "roots").is_dir() else []
+              complete = read(root / "complete").strip()
+              incomplete = None
+              if complete != str(len(dirs)):
+                  incomplete = "the render step did not finish"
+              elif not dirs:
+                  incomplete = "no `kustomization.yaml`, `kustomization.yml` or `Kustomization` found under `roots`"
+              elif any(read(d / f"{s}.rc").strip() not in RCS for d in dirs for s in ("base", "head")):
+                  incomplete = "a root has no render result"
+              for d in [] if incomplete else dirs:
                   name = read(d / "root")
                   b, h = read(d / "base.rc").strip(), read(d / "head.rc").strip()
                   title = safe(name)
+                  # kustomize and helm errors can quote Secret values, so they stay in the job log
                   if h == "1":
-                      failed += 1
-                      status = "**render failed** (base and head)" if b == "1" else "**head render failed**"
-                      rows.append(f"| `{title}` | {status} | |\n")
-                      details.append(("text", block(tail(read(d / "head.err"), trees), "text", f"{title}: head render error")))
-                      print(f"::warning::{name}: {status.replace('*', '')}")
+                      if b == "1":
+                          both += 1
+                          status = "**render failed** (base and head)"
+                      else:
+                          failed += 1
+                          status = "**head render failed**"
+                      rows.append(f"| `{title}` | {status}{SEE_LOG} | |\n")
+                      print(f"::warning::{title}: {status.replace('*', '')}")
                       continue
                   diff = rewrite(read(d / "diff"), name)
                   if b == "1":
                       failed += 1
                       status = "**base render failed**; head shown as all added" if h == "0" else "**base render failed**; root removed"
-                      rows.append(f"| `{title}` | {status} | {counts(d) if h == '0' else ''} |\n")
-                      details.append(("text", block(tail(read(d / "base.err"), trees), "text", f"{title}: base render error")))
-                      print(f"::warning::{name}: {status.replace('*', '')}")
+                      rows.append(f"| `{title}` | {status}{SEE_LOG} | {counts(d) if h == '0' else ''} |\n")
+                      print(f"::warning::{title}: {status.replace('*', '')}")
                   elif not diff:
                       unchanged += 1
                       continue
                   else:
                       status = "root added" if b == "absent" else "root removed" if h == "absent" else "changed"
                       rows.append(f"| `{title}` | {status} | {counts(d)} |\n")
-                      print(f"{name}: {status}")
+                      print(f"{title}: {status}")
                   if diff:
                       diffs.append(diff + "\n")
                       details.append(("diff", title, diff))
               heading = safe(", ".join(r.strip() for r in os.environ.get("ROOTS", "").split("\n") if r.strip()))
               head = f"<!-- kustomize-diff:{os.environ['KEY']} run:{run_id} -->\n### kustomize diff: `{heading}`\n\n"
               parts = []
-              if not rows:
+              if incomplete:
+                  state = "incomplete"
+                  head += f"**Render incomplete**: {incomplete}, so nothing was diffed; see the [run log]({run_url}).\n\n"
+                  print(f"::error::kustomize diff render incomplete: {incomplete}")
+              elif not rows:
+                  state = "unchanged"
                   head += f"No rendered changes across {unchanged} roots.\n\n"
               else:
-                  head += f"{len(rows) - failed} changed, {failed} failed to render, {unchanged} unchanged.\n\n| Root | Status | Resources |\n|---|---|---|\n"
+                  state = "changed" if len(rows) > both else "failed"
+                  head += f"{len(rows) - failed - both} changed, {failed} failed on one side, {both} failed on both sides, {unchanged} unchanged.\n\n| Root | Status | Resources |\n|---|---|---|\n"
                   parts = [("text", r) for r in rows] + [("text", "\n")] + details
               body, used, cut = head, len(head) + len(footer) + 400, False
               for p in parts:
@@ -381,14 +483,17 @@ jobs:
               body += footer
               (out / "body.md").write_text(body)
               (out / "full.diff").write_text("".join(diffs))
-              (out / "manifest.json").write_text(json.dumps({"key": os.environ["KEY"], "changed": bool(rows)}) + "\n")
+              (out / "manifest.json").write_text(json.dumps({"changed": state == "changed", "status": state}) + "\n")
+              if "GITHUB_OUTPUT" in os.environ:
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                      f.write(f"status={state}\n")
 
 
           try:
               main()
           except Exception as e:
               shutil.rmtree(out, ignore_errors=True)
-              print(f"::warning::kustomize diff not formatted: {type(e).__name__}: {e}")
+              print(f"::error::kustomize diff not formatted: {type(e).__name__}: {safe(str(e))}")
       - name: job summary
         continue-on-error: true
         run: cat "$RUNNER_TEMP/kustomize-diff/comment/body.md" >>"$GITHUB_STEP_SUMMARY"
@@ -402,6 +507,11 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 1
+      - name: fail on incomplete or unformatted diff
+        if: ${{ !cancelled() && !contains(fromJSON('["changed","unchanged","failed"]'), steps.format.outputs.status) }}
+        run: |
+          echo "::error::kustomize diff render incomplete or not formatted; see the render and format step logs"
+          exit 1
 
   comment:
     needs: [render]
@@ -433,6 +543,7 @@ jobs:
         shell: python3 {0}
         env:
           GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.key.outputs.key }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           COMMENT_DIR: ${{ runner.temp }}/kustomize-diff-comment
         run: |
@@ -511,7 +622,7 @@ jobs:
                   if len(batch) < 100:
                       break
                   page += 1
-              method, cid = action(comments, manifest["key"], run_id, manifest["changed"])
+              method, cid = action(comments, os.environ["KEY"], run_id, manifest["changed"])
               if method == "NONE":
                   print("no rendered changes and no earlier comment; nothing posted")
               elif method == "SKIP":

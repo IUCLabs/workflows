@@ -1,0 +1,4 @@
+secretGenerator:
+  - name: leak
+    literals:
+      - plaintext-literal
