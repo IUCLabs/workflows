@@ -1,0 +1,8 @@
+helmGlobals:
+  chartHome: charts
+helmCharts:
+  - name: demo
+    releaseName: demo
+    namespace: demo
+    valuesInline:
+      greeting: hi

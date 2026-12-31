@@ -154,41 +154,59 @@ the `comment` job uses it; `render` has no write access and no secrets).
 `git worktree` for the base. On `pull_request` HEAD is the merge commit, so
 its first parent is the base the PR was merged onto and the diff is exactly
 what merging changes; `github.event.pull_request.base.sha` can lag behind the
-merge commit's base and would mix base-branch commits into the diff. With
-`base_working_directory`, that repo dir is the base tree instead.
+merge commit's base and would mix base-branch commits into the diff. On other
+events the base is the previous first-parent commit, and comments are only
+posted on `pull_request` from the same repo. With `base_working_directory`,
+that repo dir is the base tree instead.
 
-Each `roots` line is searched for `kustomization.yaml`; every dir holding one
-is a root, on either side. Each root is built on both sides with pinned
+Each `roots` line is searched for `kustomization.yaml`, `kustomization.yml` or
+`Kustomization`; every dir holding one is a root, on either side, and a line
+that matches no directory on either side is warned about. Each root is built on both sides with pinned
 kustomize (sha256-checked, like yq and helm), with `--enable-helm` and
 `--helm-kube-version` only when `enable_helm` is set; exec functions and
 alpha plugins stay off. A build that fails or exceeds 5 minutes is retried
 once. yq splits the output into one file per resource,
-`<group>_<kind>_<namespace>_<name>.yaml` (`core` for the core group, empty
-namespace when cluster-scoped), and every `Secret` `data`/`stringData` value is
-replaced by `sha256:` and 12 hex digits of a hash salted per run, so equal
-values still compare equal across base and head. `diff -ruN` then runs per
-root.
+`<group>_<version>_<kind>_<namespace>_<name>.yaml` (`core` for the core group,
+empty namespace when cluster-scoped, every field percent-encoded outside
+`[A-Za-z0-9.-]`, so distinct resources never share a file); a root whose file
+count differs from its resource count is marked failed. Every `Secret`
+`data`/`stringData` value is replaced by `sha256:` and 12 hex digits of a hash
+salted per run, so equal values still compare equal across base and head; a
+`data` or `stringData` that is not a map is replaced whole. `diff -ruN` then
+runs per root.
+
+With `enable_helm`, kustomize inflates charts into each kustomization's
+`helmGlobals.chartHome` (default `charts/` beside it), so roots that share a
+base with `helmCharts` can race on that dir when built in parallel; vendor the
+charts into the repo or set `parallelism: 1`.
 
 The body (a hidden marker, a table of changed and failed roots, one
 `<details>` per changed root with a `diff` block, and the last 20 stderr lines
 of each failed render) goes to the job summary and, with the full
 untruncated `full.diff`, to the `kustomize-diff-<run id>-<key>` artifact
-(1-day retention). Diffs over 65,536 characters are truncated with a pointer
-to that artifact. The result is advisory: a render failure on either side is
-reported and the job stays green; a failed base with a good head shows the
-head as all added. Only a tool download or checksum failure fails `render`.
+(1-day retention). The body is kept under GitHub's 65,536-character comment
+limit, with a pointer to that artifact when diffs are cut. The result is
+advisory: a render failure on either side is reported and the job stays green;
+a failed base with a good head shows the head as all added, and a root that
+fails on both base and head is listed but does not count as a change. A tool
+download or checksum failure fails `render`, and so does an incomplete render
+(the render step did not finish, or no roots were found), which is reported as
+"Render incomplete", never as no changes.
 
 On `pull_request` from the same repo, `comment` upserts one comment per
 `working_directory` and `roots`, edits only `github-actions[bot]` comments
-not written by a newer run, and runs one at a time per PR. A run with no
-rendered changes updates an existing comment to say so but never creates one.
+not written by a newer run, and runs one at a time per PR. The comment key is
+derived in the `comment` job itself; the artifact supplies only the body and
+the changed/status flags. A run with no rendered changes, only roots that fail
+on both sides, or an incomplete render updates an existing comment to say so
+but never creates one.
 It never checks out or runs PR content; posting errors only warn.
 
 | Input | Type | Default | Description |
 |---|---|---|---|
 | `runs_on` | string | `ubuntu-latest` | Runner label |
 | `working_directory` | string | `.` | Directory that `roots` are relative to |
-| `roots` | string | `.` | Newline-separated dirs searched recursively for `kustomization.yaml` |
+| `roots` | string | `.` | Newline-separated dirs searched recursively for `kustomization.yaml`, `kustomization.yml` or `Kustomization` |
 | `base_working_directory` | string | `""` | Repo dir used as the base tree; empty uses `working_directory` at HEAD's first parent |
 | `enable_helm` | boolean | `false` | Install helm and pass `--enable-helm` |
 | `helm_kube_version` | string | `""` | With `enable_helm`, `--helm-kube-version`; empty leaves helm's default |

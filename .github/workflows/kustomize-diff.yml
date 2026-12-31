@@ -13,7 +13,7 @@ on:
         type: string
         default: .
       roots:
-        description: Newline-separated dirs, relative to working_directory, searched recursively; every dir holding a kustomization.yaml is a root.
+        description: Newline-separated dirs, relative to working_directory, searched recursively; every dir holding a kustomization.yaml, kustomization.yml or Kustomization is a root.
         type: string
         default: .
       base_working_directory:
@@ -169,31 +169,66 @@ jobs:
           printf '%s' "$BASE_TREE" >"$OUT/base.tree"
           # a per-run salt keeps Secret hashes comparable within the run but not guessable from the comment
           SALT=${SECRET_SALT:-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')}
+          # <group>_<version>_<kind>_<namespace>_<name>.yaml, each field percent-encoded outside [A-Za-z0-9.-] so distinct resources never share a file
           SPLIT=$(cat <<'EOF'
-          [((.apiVersion // "") | sub("/?[^/]*$"; "") | select(. != "")) // "core", ((select(has("kind")) | .kind) // ""), ((.metadata | select(has("namespace")) | .namespace) // ""), ((.metadata | select(has("name")) | .name) // "")] | join("_") | sub("[^A-Za-z0-9._-]"; "-") + ".yaml"
+          ((select(has("apiVersion")) | .apiVersion) // "" | tostring) as $v | [($v | sub("/?[^/]*$"; "") | select(. != "")) // "core", ($v | sub("^.*/"; "")), ((select(has("kind")) | .kind) // ""), ((select(has("metadata")) | .metadata | select(has("namespace")) | .namespace) // ""), ((select(has("metadata")) | .metadata | select(has("name")) | .name) // "")] | map(tostring | @uri | sub("_"; "%5F") | sub("~"; "%7E") | sub("[+]"; "%20")) | join("_") + ".yaml"
           EOF
           )
           export HEAD_TREE BASE_TREE SALT SPLIT ENABLE_HELM HELM_KUBE_VERSION ROOT_TIMEOUT
 
+          trim() {
+            sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s#(.)/+$#\1#' <<<"$1"
+          }
+
           list() {
             local r
             while IFS= read -r r; do
-              r=$(sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s#(.)/+$#\1#' <<<"$r")
+              r=$(trim "$r")
               [ -n "$r" ] && [ -d "$1/$r" ] || continue
-              env -C "$1" find "$r" -name .git -prune -o -name kustomization.yaml -type f -printf '%h\0'
+              env -C "$1" find "$r" -name .git -prune -o -type f \( -name kustomization.yaml -o -name kustomization.yml -o -name Kustomization \) -printf '%h\0'
             done <<<"$ROOTS"
           }
 
+          has_kustomization() {
+            [ -f "$1/kustomization.yaml" ] || [ -f "$1/kustomization.yml" ] || [ -f "$1/Kustomization" ]
+          }
+
+          # fails closed: a data or stringData that is not a map of entries is replaced whole
           mask() {
-            local f field kb vb k h
-            for f in "$1"/core_Secret_*.yaml; do
+            local f kind field t e kb vb k h
+            for f in "$1"/*.yaml; do
               [ -e "$f" ] || continue
-              while read -r field kb vb; do
-                k=$(base64 -d <<<"$kb")
-                h=$(printf '%s%s' "$SALT" "$vb" | sha256sum)
-                F=$field K=$k H="sha256:${h:0:12}" yq -i '.[strenv(F)][strenv(K)] = strenv(H)' "$f" || return 1
-              done < <(yq '(.data // {} | to_entries | .[] | "data " + (.key | @base64) + " " + (.value | tostring | @base64)), (.stringData // {} | to_entries | .[] | "stringData " + (.key | @base64) + " " + (.value | tostring | @base64))' "$f")
+              IFS=_ read -r _ _ kind _ <<<"${f##*/}"
+              [ "$kind" = Secret ] || continue
+              for field in data stringData; do
+                t=$(F=$field yq '.[strenv(F)] | tag' "$f" 2>/dev/null) || { echo "masking ${f##*/} failed"; return 1; }
+                [ "$t" != '!!null' ] || continue
+                if [ "$t" = '!!map' ] && e=$(F=$field yq '.[strenv(F)] | to_entries | .[] | "k" + (.key | @base64) + " v" + (.value | tostring | @base64)' "$f" 2>/dev/null); then
+                  [ -n "$e" ] || continue
+                  while read -r kb vb; do
+                    k=$(base64 -d <<<"${kb#k}")
+                    h=$(printf '%s%s' "$SALT" "${vb#v}" | sha256sum)
+                    F=$field K=$k H="sha256:${h:0:12}" yq -i '.[strenv(F)][strenv(K)] = strenv(H)' "$f" 2>/dev/null || { echo "masking ${f##*/} failed"; return 1; }
+                  done <<<"$e"
+                else
+                  h=$({ printf '%s' "$SALT"; F=$field yq -o=json -I0 '.[strenv(F)]' "$f" 2>/dev/null; } | sha256sum)
+                  F=$field H="masked, not a map: sha256:${h:0:12}" yq -i '.[strenv(F)] = strenv(H)' "$f" 2>/dev/null || { echo "masking ${f##*/} failed"; return 1; }
+                fi
+              done
             done
+          }
+
+          split_docs() {
+            local s="$1" docs files
+            [ -s "$s.yaml" ] || return 0
+            env -C "$s" yq -N -s "$SPLIT" "$s.yaml" || return 1
+            docs=$(yq -N document_index "$s.yaml" | wc -l) || return 1
+            files=$(find "$s" -mindepth 1 -maxdepth 1 -name '*.yaml' | wc -l)
+            if [ "$docs" != "$files" ]; then
+              echo "$docs resources split into $files files: resource file names collide"
+              return 1
+            fi
+            mask "$s"
           }
 
           render() {
@@ -203,7 +238,7 @@ jobs:
             mkdir -p "$d/$side"
             if [ -z "$tree" ]; then
               echo "base revision unavailable" >"$d/$side.err"
-            elif [ ! -f "$tree/$root/kustomization.yaml" ]; then
+            elif ! has_kustomization "$tree/$root"; then
               echo absent >"$d/$side.rc"
               return 0
             else
@@ -217,12 +252,17 @@ jobs:
                 [ $? != 124 ] || echo "kustomize build timed out after $ROOT_TIMEOUT" >>"$d/$side.err"
               done
             fi
-            if [ "$rc" = 0 ] && ! { env -C "$d/$side" yq -N -s "$SPLIT" "$d/$side.yaml" && mask "$d/$side"; } 2>>"$d/$side.err"; then rc=1; fi
+            if [ "$rc" = 0 ] && ! split_docs "$d/$side" >>"$d/$side.err" 2>&1; then rc=1; fi
             if [ "$rc" != 0 ]; then find "$d/$side" -mindepth 1 -delete; fi
             echo "$rc" >"$d/$side.rc"
           }
-          export -f mask render
+          export -f has_kustomization mask split_docs render
 
+          while IFS= read -r r; do
+            r=$(trim "$r")
+            [ -n "$r" ] || continue
+            [ -d "$HEAD_TREE/$r" ] || { [ -n "$BASE_TREE" ] && [ -d "$BASE_TREE/$r" ]; } || echo "::warning::roots line '$r' matches no directory on either side"
+          done <<<"$ROOTS"
           n=0
           while IFS= read -r -d '' r; do
             n=$((n + 1))
@@ -238,6 +278,8 @@ jobs:
             env -C "$d" diff -ruN base head >"$d/diff" || rc=$?
             [ "$rc" -le 1 ] || echo "::warning::diff failed for $(<"$d/root")"
           done
+          # written last: format reports an incomplete render when this is missing
+          echo "$n" >"$OUT/complete"
         env:
           HEAD_DIR: ${{ github.workspace }}/${{ inputs.working_directory }}
           BASE_DIR: ${{ steps.base.outputs.tree }}
@@ -247,6 +289,7 @@ jobs:
           PARALLELISM: ${{ inputs.parallelism }}
           ROOT_TIMEOUT: 5m
       - name: format kustomize diff
+        id: format
         continue-on-error: true
         working-directory: ${{ runner.temp }}
         shell: python3 {0}
@@ -321,14 +364,25 @@ jobs:
               trees = [read(root / "base.tree"), read(root / "head.tree")]
               out.mkdir(parents=True, exist_ok=True)
               rows, details, diffs = [], [], []
-              unchanged = failed = 0
-              for d in sorted((p for p in (root / "roots").iterdir() if p.is_dir()), key=lambda p: int(p.name)):
+              unchanged = failed = both = 0
+              dirs = sorted((p for p in (root / "roots").iterdir() if p.is_dir()), key=lambda p: int(p.name)) if (root / "roots").is_dir() else []
+              complete = read(root / "complete").strip()
+              incomplete = None
+              if complete != str(len(dirs)):
+                  incomplete = "the render step did not finish"
+              elif not dirs:
+                  incomplete = "no `kustomization.yaml`, `kustomization.yml` or `Kustomization` found under `roots`"
+              for d in [] if incomplete else dirs:
                   name = read(d / "root")
                   b, h = read(d / "base.rc").strip(), read(d / "head.rc").strip()
                   title = safe(name)
                   if h == "1":
-                      failed += 1
-                      status = "**render failed** (base and head)" if b == "1" else "**head render failed**"
+                      if b == "1":
+                          both += 1
+                          status = "**render failed** (base and head)"
+                      else:
+                          failed += 1
+                          status = "**head render failed**"
                       rows.append(f"| `{title}` | {status} | |\n")
                       details.append(("text", block(tail(read(d / "head.err"), trees), "text", f"{title}: head render error")))
                       print(f"::warning::{name}: {status.replace('*', '')}")
@@ -353,10 +407,16 @@ jobs:
               heading = safe(", ".join(r.strip() for r in os.environ.get("ROOTS", "").split("\n") if r.strip()))
               head = f"<!-- kustomize-diff:{os.environ['KEY']} run:{run_id} -->\n### kustomize diff: `{heading}`\n\n"
               parts = []
-              if not rows:
+              if incomplete:
+                  state = "incomplete"
+                  head += f"**Render incomplete**: {incomplete}, so nothing was diffed; see the [run log]({run_url}).\n\n"
+                  print(f"::error::kustomize diff render incomplete: {incomplete}")
+              elif not rows:
+                  state = "unchanged"
                   head += f"No rendered changes across {unchanged} roots.\n\n"
               else:
-                  head += f"{len(rows) - failed} changed, {failed} failed to render, {unchanged} unchanged.\n\n| Root | Status | Resources |\n|---|---|---|\n"
+                  state = "changed" if len(rows) > both else "failed"
+                  head += f"{len(rows) - failed - both} changed, {failed} failed on one side, {both} failed on both sides, {unchanged} unchanged.\n\n| Root | Status | Resources |\n|---|---|---|\n"
                   parts = [("text", r) for r in rows] + [("text", "\n")] + details
               body, used, cut = head, len(head) + len(footer) + 400, False
               for p in parts:
@@ -381,7 +441,10 @@ jobs:
               body += footer
               (out / "body.md").write_text(body)
               (out / "full.diff").write_text("".join(diffs))
-              (out / "manifest.json").write_text(json.dumps({"key": os.environ["KEY"], "changed": bool(rows)}) + "\n")
+              (out / "manifest.json").write_text(json.dumps({"changed": state == "changed", "status": state}) + "\n")
+              if "GITHUB_OUTPUT" in os.environ:
+                  with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                      f.write(f"status={state}\n")
 
 
           try:
@@ -402,6 +465,11 @@ jobs:
           if-no-files-found: ignore
           overwrite: true
           retention-days: 1
+      - name: fail on incomplete render
+        if: ${{ steps.format.outputs.status == 'incomplete' }}
+        run: |
+          echo "::error::kustomize diff render incomplete; see the render step log"
+          exit 1
 
   comment:
     needs: [render]
@@ -433,6 +501,7 @@ jobs:
         shell: python3 {0}
         env:
           GH_TOKEN: ${{ github.token }}
+          KEY: ${{ steps.key.outputs.key }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           COMMENT_DIR: ${{ runner.temp }}/kustomize-diff-comment
         run: |
@@ -511,7 +580,7 @@ jobs:
                   if len(batch) < 100:
                       break
                   page += 1
-              method, cid = action(comments, manifest["key"], run_id, manifest["changed"])
+              method, cid = action(comments, os.environ["KEY"], run_id, manifest["changed"])
               if method == "NONE":
                   print("no rendered changes and no earlier comment; nothing posted")
               elif method == "SKIP":

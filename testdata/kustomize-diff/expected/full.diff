@@ -1,12 +1,12 @@
---- a/apps/added/core_Namespace__added.yaml
-+++ b/apps/added/core_Namespace__added.yaml
+--- a/apps/added/core_v1_Namespace__added.yaml
++++ b/apps/added/core_v1_Namespace__added.yaml
 @@ -0,0 +1,4 @@
 +apiVersion: v1
 +kind: Namespace
 +metadata:
 +  name: added
---- a/apps/base-fail/core_ConfigMap__base-fail.yaml
-+++ b/apps/base-fail/core_ConfigMap__base-fail.yaml
+--- a/apps/base-fail/core_v1_ConfigMap__base-fail.yaml
++++ b/apps/base-fail/core_v1_ConfigMap__base-fail.yaml
 @@ -0,0 +1,6 @@
 +apiVersion: v1
 +data:
@@ -14,8 +14,18 @@
 +kind: ConfigMap
 +metadata:
 +  name: base-fail
---- a/apps/changed/apps_Deployment_demo_web.yaml
-+++ b/apps/changed/apps_Deployment_demo_web.yaml
+--- a/apps/capital/core_v1_ConfigMap__capital.yaml
++++ b/apps/capital/core_v1_ConfigMap__capital.yaml
+@@ -1,6 +1,6 @@
+ apiVersion: v1
+ data:
+-  value: "1"
++  value: "2"
+ kind: ConfigMap
+ metadata:
+   name: capital
+--- a/apps/changed/apps_v1_Deployment_demo_web.yaml
++++ b/apps/changed/apps_v1_Deployment_demo_web.yaml
 @@ -4,7 +4,7 @@
    name: web
    namespace: demo
@@ -32,8 +42,8 @@
 -        - image: nginx:1.27
 +        - image: nginx:1.28
            name: web
---- a/apps/changed/core_ConfigMap_demo_old.yaml
-+++ b/apps/changed/core_ConfigMap_demo_old.yaml
+--- a/apps/changed/core_v1_ConfigMap_demo_old.yaml
++++ b/apps/changed/core_v1_ConfigMap_demo_old.yaml
 @@ -1,7 +0,0 @@
 -apiVersion: v1
 -data:
@@ -42,8 +52,8 @@
 -metadata:
 -  name: old
 -  namespace: demo
---- a/apps/changed/core_Service_demo_web.yaml
-+++ b/apps/changed/core_Service_demo_web.yaml
+--- a/apps/changed/core_v1_Service_demo_web.yaml
++++ b/apps/changed/core_v1_Service_demo_web.yaml
 @@ -0,0 +1,10 @@
 +apiVersion: v1
 +kind: Service
@@ -55,8 +65,8 @@
 +    - port: 80
 +  selector:
 +    app: web
---- a/apps/changed/rbac.authorization.k8s.io_ClusterRole__web-reader.yaml
-+++ b/apps/changed/rbac.authorization.k8s.io_ClusterRole__web-reader.yaml
+--- a/apps/changed/rbac.authorization.k8s.io_v1_ClusterRole__web-reader.yaml
++++ b/apps/changed/rbac.authorization.k8s.io_v1_ClusterRole__web-reader.yaml
 @@ -0,0 +1,11 @@
 +apiVersion: rbac.authorization.k8s.io/v1
 +kind: ClusterRole
@@ -69,8 +79,29 @@
 +      - pods
 +    verbs:
 +      - get
---- a/apps/fence/core_ConfigMap__readme.yaml
-+++ b/apps/fence/core_ConfigMap__readme.yaml
+--- a/apps/collide/autoscaling_v1_HorizontalPodAutoscaler__web.yaml
++++ b/apps/collide/autoscaling_v1_HorizontalPodAutoscaler__web.yaml
+@@ -3,7 +3,7 @@
+ metadata:
+   name: web
+ spec:
+-  maxReplicas: 3
++  maxReplicas: 5
+   scaleTargetRef:
+     apiVersion: apps/v1
+     kind: Deployment
+--- a/apps/collide/rbac.authorization.k8s.io_v1_ClusterRole__system%3Afoo%3Abar.yaml
++++ b/apps/collide/rbac.authorization.k8s.io_v1_ClusterRole__system%3Afoo%3Abar.yaml
+@@ -6,6 +6,6 @@
+   - apiGroups:
+       - ""
+     resources:
+-      - pods
++      - secrets
+     verbs:
+       - get
+--- a/apps/fence/core_v1_ConfigMap__readme.yaml
++++ b/apps/fence/core_v1_ConfigMap__readme.yaml
 @@ -1,9 +1,9 @@
  apiVersion: v1
  data:
@@ -84,15 +115,25 @@
  kind: ConfigMap
  metadata:
    name: readme
---- a/apps/removed/core_Namespace__removed.yaml
-+++ b/apps/removed/core_Namespace__removed.yaml
+--- a/apps/helm/core_v1_ConfigMap_demo_demo-greeting.yaml
++++ b/apps/helm/core_v1_ConfigMap_demo_demo-greeting.yaml
+@@ -1,6 +1,6 @@
+ apiVersion: v1
+ data:
+-  greeting: hello
++  greeting: hi
+ kind: ConfigMap
+ metadata:
+   name: demo-greeting
+--- a/apps/removed/core_v1_Namespace__removed.yaml
++++ b/apps/removed/core_v1_Namespace__removed.yaml
 @@ -1,4 +0,0 @@
 -apiVersion: v1
 -kind: Namespace
 -metadata:
 -  name: removed
---- a/apps/secret/core_Secret_demo_creds.yaml
-+++ b/apps/secret/core_Secret_demo_creds.yaml
+--- a/apps/secret/core_v1_Secret_demo_creds.yaml
++++ b/apps/secret/core_v1_Secret_demo_creds.yaml
 @@ -1,10 +1,10 @@
  apiVersion: v1
  data:
@@ -106,3 +147,22 @@
  stringData:
 -  token: sha256:0004041e5408
 +  token: sha256:d59aeb4dcd3b
+--- a/apps/secret-str/core_v1_Secret__opaque-string.yaml
++++ b/apps/secret-str/core_v1_Secret__opaque-string.yaml
+@@ -1,5 +1,5 @@
+ apiVersion: v1
+-data: 'masked, not a map: sha256:128879eef662'
++data: 'masked, not a map: sha256:2e64a0fabc73'
+ kind: Secret
+ metadata:
+   name: opaque-string
+--- a/apps/yml/core_v1_ConfigMap__yml.yaml
++++ b/apps/yml/core_v1_ConfigMap__yml.yaml
+@@ -1,6 +1,6 @@
+ apiVersion: v1
+ data:
+-  value: "1"
++  value: "2"
+ kind: ConfigMap
+ metadata:
+   name: yml

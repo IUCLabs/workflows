@@ -560,6 +560,18 @@ jobs:
       working_directory: testdata/kustomize-diff/head
       base_working_directory: testdata/kustomize-diff/base
       roots: apps
+      enable_helm: true
+      ca_file: ""
+
+  kustomize-diff-parent:
+    uses: ./.github/workflows/kustomize-diff.yml # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ form
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      working_directory: testdata/kustomize-diff/head
+      roots: apps/noop
+      comment: false
       ca_file: ""
 
   kustomize-diff-format:
@@ -595,10 +607,10 @@ jobs:
           yq 'explode(.) | .jobs.comment.steps[] | select(.name == "post kustomize diff comment") | .run' "$w" >"$post"
           export GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=42 HEAD_SHA=0123456789abcdef \
             KEY=0123456789abcdef ARTIFACT=kustomize-diff-42-0123456789abcdef SECRET_SALT=fixture \
-            PARALLELISM=4 ROOT_TIMEOUT=1m ENABLE_HELM=false HELM_KUBE_VERSION=""
+            PARALLELISM=4 ROOT_TIMEOUT=1m ENABLE_HELM=true HELM_KUBE_VERSION=""
           kd() {
             mkdir -p "$1"
-            RUNNER_TEMP="$1" BASE_DIR="$2" HEAD_DIR="$3" ROOTS="$4" bash -eo pipefail "$render"
+            RUNNER_TEMP="$1" BASE_DIR="$2" HEAD_DIR="$3" ROOTS="$4" bash -eo pipefail "$render" || echo "render exited $?"
             (cd "$1" && RUNNER_TEMP="$1" ROOTS="$4" python3 -I "$format")
           }
           kd "$RUNNER_TEMP/fixture" "$t/base" "$t/head" apps
@@ -606,16 +618,43 @@ jobs:
           diff -r "$t/expected" "$c"
           if grep -rE 'plaintext|cGxhaW50ZXh0' "$c"; then echo "::error::Secret value left in the diff"; exit 1; fi
           grep -qx '``````diff' "$c/body.md"
+          grep -qxF '+++ b/apps/collide/rbac.authorization.k8s.io_v1_ClusterRole__system%3Afoo%3Abar.yaml' "$c/full.diff"
+          grep -qxF '+++ b/apps/collide/autoscaling_v1_HorizontalPodAutoscaler__web.yaml' "$c/full.diff"
+          grep -qx "+data: 'masked, not a map: sha256:[0-9a-f]\{12\}'" "$c/full.diff"
+          grep -qxF '+  greeting: hi' "$c/full.diff"
+          grep -qF '| `apps/both-fail` | **render failed** (base and head) | |' "$c/body.md"
           SECRET_SALT=other kd "$RUNNER_TEMP/salted" "$t/base" "$t/head" apps >/dev/null
           if grep -q 'sha256:294095115732' "$RUNNER_TEMP/salted/kustomize-diff/comment/full.diff"; then echo "::error::Secret hash ignores the salt"; exit 1; fi
           kd "$RUNNER_TEMP/noop" "$t/head" "$t/head" $'apps/noop\n  apps/secret/\n\napps/changed'
           grep -qx 'No rendered changes across 3 roots.' "$RUNNER_TEMP/noop/kustomize-diff/comment/body.md"
           jq -e '.changed == false' "$RUNNER_TEMP/noop/kustomize-diff/comment/manifest.json"
           kd "$RUNNER_TEMP/no-base" "" "$t/head" apps
-          [ "$(grep -c 'base render failed\*\*; head shown as all added' "$RUNNER_TEMP/no-base/kustomize-diff/comment/body.md")" = 6 ]
+          [ "$(grep -c 'base render failed\*\*; head shown as all added' "$RUNNER_TEMP/no-base/kustomize-diff/comment/body.md")" = 12 ]
           grep -qx 'base revision unavailable' "$RUNNER_TEMP/no-base/kustomize-diff/comment/body.md"
           kd "$RUNNER_TEMP/new-dir" "$t/missing" "$t/head" apps
-          [ "$(grep -c '| root added |' "$RUNNER_TEMP/new-dir/kustomize-diff/comment/body.md")" = 6 ]
+          [ "$(grep -c '| root added |' "$RUNNER_TEMP/new-dir/kustomize-diff/comment/body.md")" = 11 ]
+          kd "$RUNNER_TEMP/both" "$t/base" "$t/head" apps/both-fail
+          grep -qx '0 changed, 0 failed on one side, 1 failed on both sides, 0 unchanged.' "$RUNNER_TEMP/both/kustomize-diff/comment/body.md"
+          jq -e '.changed == false and .status == "failed"' "$RUNNER_TEMP/both/kustomize-diff/comment/manifest.json"
+          kd "$RUNNER_TEMP/wrong-dir" "$t/base" "$t/missing" apps
+          out=$(kd "$RUNNER_TEMP/no-roots" "$t/base" "$t/head" $'apps/empty-missing\napps/helm/charts' 2>&1)
+          grep -qxF "::warning::roots line 'apps/empty-missing' matches no directory on either side" <<<"$out"
+          for r in wrong-dir no-roots; do
+            m="$RUNNER_TEMP/$r/kustomize-diff/comment"
+            grep -q '^\*\*Render incomplete\*\*: ' "$m/body.md"
+            if grep -q 'No rendered changes' "$m/body.md"; then echo "::error::$r: incomplete render reported as no changes"; exit 1; fi
+            jq -e '.changed == false and .status == "incomplete"' "$m/manifest.json"
+          done
+          stub="$RUNNER_TEMP/stub"
+          mkdir -p "$stub/bin" "$stub/tree/r"
+          printf 'resources: []\n' >"$stub/tree/r/kustomization.yaml"
+          cat >"$stub/bin/kustomize" <<'STUB'
+          #!/bin/sh
+          printf 'kind: ConfigMap\nmetadata:\n  name: dup\n---\nkind: ConfigMap\nmetadata:\n  name: dup\n'
+          STUB
+          chmod +x "$stub/bin/kustomize"
+          PATH="$stub/bin:$PATH" kd "$RUNNER_TEMP/dup" "$stub/tree" "$stub/tree" r
+          grep -qx '2 resources split into 1 files: resource file names collide' "$RUNNER_TEMP/dup/kustomize-diff/comment/body.md"
           big="$RUNNER_TEMP/big-tree"
           mkdir -p "$big/base/r" "$big/head/r"
           for s in base head; do
@@ -661,7 +700,10 @@ jobs:
           [ "$out" = '::notice::no kustomize diff to post' ]
           yq '.jobs.render.steps[] | select(.name == "kustomize diff key") | .run' "$w" >"$RUNNER_TEMP/key.sh"
           yq 'explode(.) | .jobs.comment.steps[] | select(.name == "kustomize diff key") | .run' "$w" | diff "$RUNNER_TEMP/key.sh" -
-          echo "kustomize diff: fixture matches expected; Secret values hashed with the salt; fence outgrows content backticks; a no-op diff is marked unchanged; a missing base shows every root as added; a 3000-key diff is truncated under 65536 chars with the full diff kept; post matches only bot comments, keeps newer runs, never creates a no-change comment, warns when the API is down; both jobs derive the same key"
+          guards=$(yq '.jobs.comment.if, (.jobs.comment.steps[] | select(.name == "post kustomize diff comment") | .env.KEY), (.jobs.render.steps[] | select(.name == "fail on incomplete render") | .if)' "$w")
+          e='$'
+          [ "$guards" = "$e{{ !cancelled() && inputs.comment && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.render.result != 'skipped' }}"$'\n'"$e{{ steps.key.outputs.key }}"$'\n'"$e{{ steps.format.outputs.status == 'incomplete' }}" ]
+          echo "kustomize diff: fixture matches expected; Secret values hashed with the salt; fence outgrows content backticks; a no-op diff is marked unchanged; a missing base shows every root as added; colliding names and API versions get distinct files and a split count mismatch fails the root; a non-map Secret data is masked whole; a helm chart renders; a both-sides failure is shown but not changed; a broken or empty render is incomplete, never no changes; a 3000-key diff is truncated under 65536 chars with the full diff kept; post matches only bot comments, keeps newer runs, never creates a no-change comment, warns when the API is down; both jobs derive the same key; comments only on same-repo pull_request and match on their own key"
 
   terraform-env-rejects-bad:
     runs-on: ubuntu-latest
