@@ -574,6 +574,15 @@ jobs:
       comment: false
       ca_file: ""
 
+  kustomize-diff-parent-status:
+    needs: [kustomize-diff-parent]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: '[ "$STATUS" = unchanged ] || { echo "::error::kustomize-diff-parent status is ''$STATUS'', want unchanged"; exit 1; }'
+        env:
+          STATUS: ${{ needs.kustomize-diff-parent.outputs.status }}
+
   kustomize-diff-format:
     runs-on: ubuntu-latest
     permissions:
@@ -610,7 +619,7 @@ jobs:
             PARALLELISM=4 ROOT_TIMEOUT=1m ENABLE_HELM=true HELM_KUBE_VERSION=""
           kd() {
             mkdir -p "$1"
-            RUNNER_TEMP="$1" BASE_DIR="$2" HEAD_DIR="$3" ROOTS="$4" bash -eo pipefail "$render" || echo "render exited $?"
+            RUNNER_TEMP="$1" BASE_DIR="$2" HEAD_DIR="$3" ROOTS="$4" bash --noprofile --norc -eo pipefail "$render" || echo "render exited $?"
             (cd "$1" && RUNNER_TEMP="$1" ROOTS="$4" python3 -I "$format")
           }
           kd "$RUNNER_TEMP/fixture" "$t/base" "$t/head" apps
@@ -620,9 +629,16 @@ jobs:
           grep -qx '``````diff' "$c/body.md"
           grep -qxF '+++ b/apps/collide/rbac.authorization.k8s.io_v1_ClusterRole__system%3Afoo%3Abar.yaml' "$c/full.diff"
           grep -qxF '+++ b/apps/collide/autoscaling_v1_HorizontalPodAutoscaler__web.yaml' "$c/full.diff"
+          grep -qxF '+++ b/apps/collide/_v1_ConfigMap__shared.yaml' "$c/full.diff"
+          grep -qxF '+++ b/apps/collide/core_v1_ConfigMap__shared.yaml' "$c/full.diff"
           grep -qx "+data: 'masked, not a map: sha256:[0-9a-f]\{12\}'" "$c/full.diff"
+          grep -qx "+    kubectl.kubernetes.io/last-applied-configuration: 'masked: sha256:[0-9a-f]\{12\}'" "$c/full.diff"
           grep -qxF '+  greeting: hi' "$c/full.diff"
+          # shellcheck disable=SC2016
           grep -qF '| `apps/both-fail` | **render failed** (base and head) | |' "$c/body.md"
+          grep -qF 'Error: <object elided>: json: unsupported type' "$c/body.md"
+          grep -qF 'literal source <object elided>' "$c/body.md"
+          if grep -rE 'UExBSU5MRUFL|PLAINLEAK|plaintext-dump|plaintext-literal' "$c"; then echo "::error::kustomize error text leaked a Secret value"; exit 1; fi
           SECRET_SALT=other kd "$RUNNER_TEMP/salted" "$t/base" "$t/head" apps >/dev/null
           if grep -q 'sha256:294095115732' "$RUNNER_TEMP/salted/kustomize-diff/comment/full.diff"; then echo "::error::Secret hash ignores the salt"; exit 1; fi
           kd "$RUNNER_TEMP/noop" "$t/head" "$t/head" $'apps/noop\n  apps/secret/\n\napps/changed'
@@ -700,10 +716,36 @@ jobs:
           [ "$out" = '::notice::no kustomize diff to post' ]
           yq '.jobs.render.steps[] | select(.name == "kustomize diff key") | .run' "$w" >"$RUNNER_TEMP/key.sh"
           yq 'explode(.) | .jobs.comment.steps[] | select(.name == "kustomize diff key") | .run' "$w" | diff "$RUNNER_TEMP/key.sh" -
-          guards=$(yq '.jobs.comment.if, (.jobs.comment.steps[] | select(.name == "post kustomize diff comment") | .env.KEY), (.jobs.render.steps[] | select(.name == "fail on incomplete render") | .if)' "$w")
+          guards=$(yq '.jobs.comment.if, (.jobs.comment.steps[] | select(.name == "post kustomize diff comment") | .env.KEY), (.jobs.render.steps[] | select(.name == "fail on incomplete or unformatted diff") | .if), (.jobs.render.steps[] | select(.name == "render") | .shell), .jobs.render.outputs.status, .on.workflow_call.outputs.status.value' "$w")
           e='$'
-          [ "$guards" = "$e{{ !cancelled() && inputs.comment && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.render.result != 'skipped' }}"$'\n'"$e{{ steps.key.outputs.key }}"$'\n'"$e{{ steps.format.outputs.status == 'incomplete' }}" ]
-          echo "kustomize diff: fixture matches expected; Secret values hashed with the salt; fence outgrows content backticks; a no-op diff is marked unchanged; a missing base shows every root as added; colliding names and API versions get distinct files and a split count mismatch fails the root; a non-map Secret data is masked whole; a helm chart renders; a both-sides failure is shown but not changed; a broken or empty render is incomplete, never no changes; a 3000-key diff is truncated under 65536 chars with the full diff kept; post matches only bot comments, keeps newer runs, never creates a no-change comment, warns when the API is down; both jobs derive the same key; comments only on same-repo pull_request and match on their own key"
+          [ "$guards" = "$e{{ !cancelled() && inputs.comment && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.render.result != 'skipped' }}"$'\n'"$e{{ steps.key.outputs.key }}"$'\n'"$e{{ !cancelled() && !contains(fromJSON('[\"changed\",\"unchanged\",\"failed\"]'), steps.format.outputs.status) }}"$'\nbash\n'"$e{{ steps.format.outputs.status }}"$'\n'"$e{{ jobs.render.outputs.status }}" ]
+          crash="$RUNNER_TEMP/crash"
+          mkdir -p "$crash/kustomize-diff/roots/1/root"
+          echo 1 >"$crash/kustomize-diff/complete"
+          : >"$crash/gh_output"
+          out=$(cd "$crash" && RUNNER_TEMP="$crash" ROOTS=r GITHUB_OUTPUT="$crash/gh_output" python3 -I "$format")
+          grep -q '^::error::kustomize diff not formatted: ' <<<"$out"
+          [ ! -s "$crash/gh_output" ]
+          [ ! -e "$crash/kustomize-diff/comment" ]
+          dump="$RUNNER_TEMP/dump/kustomize-diff"
+          mkdir -p "$dump/roots/1"
+          echo 1 >"$dump/complete"
+          printf r >"$dump/roots/1/root"
+          echo absent >"$dump/roots/1/base.rc"
+          echo 1 >"$dump/roots/1/head.rc"
+          cat >"$dump/roots/1/head.err" <<'EOF'
+          Error: []interface {}{map[string]interface {}{"k":"LEAK1 }\"{"}, "LEAK2"}: bad
+          Error: map[data:map[k:LEAK3] kind:Secret]: bad
+          Error: unsupported type: map[interface {}]interface {}
+          Error: map[string]interface {}{"k":"LEAK4
+          EOF
+          (cd "$RUNNER_TEMP/dump" && RUNNER_TEMP="$RUNNER_TEMP/dump" ROOTS=r python3 -I "$format") >/dev/null
+          b="$dump/comment/body.md"
+          if grep -q LEAK "$b"; then echo "::error::Go value dump left in the error tail"; exit 1; fi
+          grep -qx 'Error: <object elided>: bad' "$b"
+          grep -qxF 'Error: unsupported type: map[interface {}]interface {}' "$b"
+          grep -qx 'Error: <object elided>' "$b"
+          echo "kustomize diff: fixture matches expected; Secret values hashed with the salt; fence outgrows content backticks; a no-op diff is marked unchanged; a missing base shows every root as added; colliding names, API versions and v1 vs core/v1 get distinct files and a split count mismatch fails the root; a non-map Secret data is masked whole, and so is a Secret last-applied-configuration; Go value dumps and literal sources in kustomize errors are elided; a helm chart renders; a both-sides failure is shown but not changed; a broken or empty render is incomplete, never no changes; a crashed formatter writes no status; a 3000-key diff is truncated under 65536 chars with the full diff kept; post matches only bot comments, keeps newer runs, never creates a no-change comment, warns when the API is down; both jobs derive the same key; comments only on same-repo pull_request and match on their own key"
 
   terraform-env-rejects-bad:
     runs-on: ubuntu-latest

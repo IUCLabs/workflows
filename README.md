@@ -166,14 +166,15 @@ kustomize (sha256-checked, like yq and helm), with `--enable-helm` and
 `--helm-kube-version` only when `enable_helm` is set; exec functions and
 alpha plugins stay off. A build that fails or exceeds 5 minutes is retried
 once. yq splits the output into one file per resource,
-`<group>_<version>_<kind>_<namespace>_<name>.yaml` (`core` for the core group,
-empty namespace when cluster-scoped, every field percent-encoded outside
-`[A-Za-z0-9.-]`, so distinct resources never share a file); a root whose file
-count differs from its resource count is marked failed. Every `Secret`
-`data`/`stringData` value is replaced by `sha256:` and 12 hex digits of a hash
-salted per run, so equal values still compare equal across base and head; a
-`data` or `stringData` that is not a map is replaced whole. `diff -ruN` then
-runs per root.
+`<group>_<version>_<kind>_<namespace>_<name>.yaml` (empty group for the core
+group, so `v1` and `core/v1` stay distinct; empty namespace when
+cluster-scoped; every field percent-encoded outside `[A-Za-z0-9.-]`); a root
+whose file count differs from its resource count, because two names still
+collide, is marked failed. Every `Secret` `data`/`stringData` value and its
+`kubectl.kubernetes.io/last-applied-configuration` annotation are replaced by
+`sha256:` and 12 hex digits of a hash salted per run, so equal values still
+compare equal across base and head; a `data` or `stringData` that is not a map
+is replaced whole. `diff -ruN` then runs per root.
 
 With `enable_helm`, kustomize inflates charts into each kustomization's
 `helmGlobals.chartHome` (default `charts/` beside it), so roots that share a
@@ -182,7 +183,8 @@ charts into the repo or set `parallelism: 1`.
 
 The body (a hidden marker, a table of changed and failed roots, one
 `<details>` per changed root with a `diff` block, and the last 20 stderr lines
-of each failed render) goes to the job summary and, with the full
+of each failed render, with Go value dumps and `secretGenerator` literal
+sources replaced by `<object elided>`) goes to the job summary and, with the full
 untruncated `full.diff`, to the `kustomize-diff-<run id>-<key>` artifact
 (1-day retention). The body is kept under GitHub's 65,536-character comment
 limit, with a pointer to that artifact when diffs are cut. The result is
@@ -201,6 +203,10 @@ the changed/status flags. A run with no rendered changes, only roots that fail
 on both sides, or an incomplete render updates an existing comment to say so
 but never creates one.
 It never checks out or runs PR content; posting errors only warn.
+
+Outputs: `status`, the `render` result: `changed`, `unchanged`, `failed` (only
+roots that fail on both sides) or `incomplete`; empty when the diff was not
+formatted. `render` fails unless it is `changed`, `unchanged` or `failed`.
 
 | Input | Type | Default | Description |
 |---|---|---|---|

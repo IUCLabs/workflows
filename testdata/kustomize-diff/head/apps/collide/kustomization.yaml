@@ -1,3 +1,7 @@
 resources:
-  - clusterroles.yaml
-  - hpa.yaml
+  - clusterrole-colon.yaml
+  - clusterrole-dash.yaml
+  - hpa-v1.yaml
+  - hpa-v2.yaml
+  - configmap-v1.yaml
+  - configmap-core.yaml
