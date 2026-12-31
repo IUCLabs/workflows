@@ -168,6 +168,22 @@
  stringData:
 -  token: sha256:0004041e5408
 +  token: sha256:d59aeb4dcd3b
+--- a/apps/secret-nlkey/_v1_Secret__newline-key.yaml
++++ b/apps/secret-nlkey/_v1_Secret__newline-key.yaml
+@@ -0,0 +1,13 @@
++apiVersion: v1
++data:
++  ? |
++    k
++  : sha256:1ff0229e384b
++  ok: sha256:a5512fdaa915
++kind: Secret
++metadata:
++  name: newline-key
++stringData:
++  ? |
++    blockkey
++  : sha256:9ba8d1b04b2e
 --- a/apps/secret-str/_v1_Secret__opaque-string.yaml
 +++ b/apps/secret-str/_v1_Secret__opaque-string.yaml
 @@ -1,5 +1,5 @@

@@ -635,20 +635,22 @@ jobs:
           grep -qx "+    kubectl.kubernetes.io/last-applied-configuration: 'masked: sha256:[0-9a-f]\{12\}'" "$c/full.diff"
           grep -qxF '+  greeting: hi' "$c/full.diff"
           # shellcheck disable=SC2016
-          grep -qF '| `apps/both-fail` | **render failed** (base and head) | |' "$c/body.md"
-          grep -qF 'Error: <object elided>: json: unsupported type' "$c/body.md"
-          grep -qF 'literal source <object elided>' "$c/body.md"
-          if grep -rE 'UExBSU5MRUFL|PLAINLEAK|plaintext-dump|plaintext-literal' "$c"; then echo "::error::kustomize error text leaked a Secret value"; exit 1; fi
+          grep -qF '| `apps/both-fail` | **render failed** (base and head) — see the `render` job log | |' "$c/body.md"
+          # shellcheck disable=SC2016
+          grep -qF '| `apps/leak-data` | **head render failed** — see the `render` job log | |' "$c/body.md"
+          grep -qxF '+  ? |' "$c/full.diff"
+          if grep -rE 'plaintext-dump|plaintext-literal|plaintext-newline|plaintext-blockkey|cGxhaW50ZXh0|Error:|render error' "$c"; then echo "::error::kustomize error text or a Secret value reached the comment"; exit 1; fi
           SECRET_SALT=other kd "$RUNNER_TEMP/salted" "$t/base" "$t/head" apps >/dev/null
           if grep -q 'sha256:294095115732' "$RUNNER_TEMP/salted/kustomize-diff/comment/full.diff"; then echo "::error::Secret hash ignores the salt"; exit 1; fi
           kd "$RUNNER_TEMP/noop" "$t/head" "$t/head" $'apps/noop\n  apps/secret/\n\napps/changed'
           grep -qx 'No rendered changes across 3 roots.' "$RUNNER_TEMP/noop/kustomize-diff/comment/body.md"
           jq -e '.changed == false' "$RUNNER_TEMP/noop/kustomize-diff/comment/manifest.json"
-          kd "$RUNNER_TEMP/no-base" "" "$t/head" apps
-          [ "$(grep -c 'base render failed\*\*; head shown as all added' "$RUNNER_TEMP/no-base/kustomize-diff/comment/body.md")" = 12 ]
-          grep -qx 'base revision unavailable' "$RUNNER_TEMP/no-base/kustomize-diff/comment/body.md"
+          out=$(kd "$RUNNER_TEMP/no-base" "" "$t/head" apps)
+          [ "$(grep -c 'base render failed\*\*; head shown as all added' "$RUNNER_TEMP/no-base/kustomize-diff/comment/body.md")" = 13 ]
+          grep -qx 'base revision unavailable' <<<"$out"
+          if grep -q 'base revision unavailable' "$RUNNER_TEMP/no-base/kustomize-diff/comment/body.md"; then echo "::error::render stderr copied into the comment"; exit 1; fi
           kd "$RUNNER_TEMP/new-dir" "$t/missing" "$t/head" apps
-          [ "$(grep -c '| root added |' "$RUNNER_TEMP/new-dir/kustomize-diff/comment/body.md")" = 11 ]
+          [ "$(grep -c '| root added |' "$RUNNER_TEMP/new-dir/kustomize-diff/comment/body.md")" = 12 ]
           kd "$RUNNER_TEMP/both" "$t/base" "$t/head" apps/both-fail
           grep -qx '0 changed, 0 failed on one side, 1 failed on both sides, 0 unchanged.' "$RUNNER_TEMP/both/kustomize-diff/comment/body.md"
           jq -e '.changed == false and .status == "failed"' "$RUNNER_TEMP/both/kustomize-diff/comment/manifest.json"
@@ -669,8 +671,22 @@ jobs:
           printf 'kind: ConfigMap\nmetadata:\n  name: dup\n---\nkind: ConfigMap\nmetadata:\n  name: dup\n'
           STUB
           chmod +x "$stub/bin/kustomize"
-          PATH="$stub/bin:$PATH" kd "$RUNNER_TEMP/dup" "$stub/tree" "$stub/tree" r
-          grep -qx '2 resources split into 1 files: resource file names collide' "$RUNNER_TEMP/dup/kustomize-diff/comment/body.md"
+          out=$(PATH="$stub/bin:$PATH" kd "$RUNNER_TEMP/dup" "$stub/tree" "$stub/tree" r)
+          grep -qx '2 resources split into 1 files: resource file names collide' <<<"$out"
+          grep -qF '**render failed** (base and head)' "$RUNNER_TEMP/dup/kustomize-diff/comment/body.md"
+          long="$RUNNER_TEMP/long-tree"
+          mkdir -p "$long/r"
+          a=$(printf 'a%.0s' {1..240})
+          printf 'resources:\n  - cm.yaml\n' >"$long/r/kustomization.yaml"
+          printf 'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: %s\n---\napiVersion: v1\nkind: Secret\nmetadata:\n  name: %s\nstringData:\n  k: plaintext-long\n' "$a" "$a" >"$long/r/cm.yaml"
+          kd "$RUNNER_TEMP/long" "$RUNNER_TEMP/missing" "$long" r
+          c="$RUNNER_TEMP/long/kustomize-diff/comment"
+          for n in "_v1_ConfigMap__$a" "_v1_Secret__$a"; do
+            h=$(printf '%s' "$n" | sha256sum)
+            grep -qxF "+++ b/r/${n:0:180}_${h:0:12}.yaml" "$c/full.diff"
+          done
+          grep -qx '+  k: sha256:[0-9a-f]\{12\}' "$c/full.diff"
+          if grep -q plaintext-long "$c/full.diff"; then echo "::error::a Secret with a long name was not masked"; exit 1; fi
           big="$RUNNER_TEMP/big-tree"
           mkdir -p "$big/base/r" "$big/head/r"
           for s in base head; do
@@ -722,6 +738,8 @@ jobs:
           crash="$RUNNER_TEMP/crash"
           mkdir -p "$crash/kustomize-diff/roots/1/root"
           echo 1 >"$crash/kustomize-diff/complete"
+          echo absent >"$crash/kustomize-diff/roots/1/base.rc"
+          echo 0 >"$crash/kustomize-diff/roots/1/head.rc"
           : >"$crash/gh_output"
           out=$(cd "$crash" && RUNNER_TEMP="$crash" ROOTS=r GITHUB_OUTPUT="$crash/gh_output" python3 -I "$format")
           grep -q '^::error::kustomize diff not formatted: ' <<<"$out"
@@ -733,19 +751,23 @@ jobs:
           printf r >"$dump/roots/1/root"
           echo absent >"$dump/roots/1/base.rc"
           echo 1 >"$dump/roots/1/head.rc"
-          cat >"$dump/roots/1/head.err" <<'EOF'
-          Error: []interface {}{map[string]interface {}{"k":"LEAK1 }\"{"}, "LEAK2"}: bad
-          Error: map[data:map[k:LEAK3] kind:Secret]: bad
-          Error: unsupported type: map[interface {}]interface {}
-          Error: map[string]interface {}{"k":"LEAK4
-          EOF
-          (cd "$RUNNER_TEMP/dump" && RUNNER_TEMP="$RUNNER_TEMP/dump" ROOTS=r python3 -I "$format") >/dev/null
+          { printf 'Error: map[data:map[k:LEAK1] kind:Secret]: bad\n'; head -c 200000 /dev/zero | tr '\0' '['; } >"$dump/roots/1/head.err"
+          (cd "$RUNNER_TEMP/dump" && RUNNER_TEMP="$RUNNER_TEMP/dump" ROOTS=r timeout 10 python3 -I "$format") >/dev/null
           b="$dump/comment/body.md"
-          if grep -q LEAK "$b"; then echo "::error::Go value dump left in the error tail"; exit 1; fi
-          grep -qx 'Error: <object elided>: bad' "$b"
-          grep -qxF 'Error: unsupported type: map[interface {}]interface {}' "$b"
-          grep -qx 'Error: <object elided>' "$b"
-          echo "kustomize diff: fixture matches expected; Secret values hashed with the salt; fence outgrows content backticks; a no-op diff is marked unchanged; a missing base shows every root as added; colliding names, API versions and v1 vs core/v1 get distinct files and a split count mismatch fails the root; a non-map Secret data is masked whole, and so is a Secret last-applied-configuration; Go value dumps and literal sources in kustomize errors are elided; a helm chart renders; a both-sides failure is shown but not changed; a broken or empty render is incomplete, never no changes; a crashed formatter writes no status; a 3000-key diff is truncated under 65536 chars with the full diff kept; post matches only bot comments, keeps newer runs, never creates a no-change comment, warns when the API is down; both jobs derive the same key; comments only on same-repo pull_request and match on their own key"
+          if grep -qE 'LEAK|Error' "$b"; then echo "::error::render stderr copied into the comment"; exit 1; fi
+          # shellcheck disable=SC2016
+          grep -qxF '| `r` | **head render failed** — see the `render` job log | |' "$b"
+          for rc in missing 2 ''; do
+            bad="$RUNNER_TEMP/bad-rc-$rc/kustomize-diff"
+            mkdir -p "$bad/roots/1"
+            echo 1 >"$bad/complete"
+            printf r >"$bad/roots/1/root"
+            echo 0 >"$bad/roots/1/base.rc"
+            [ "$rc" = missing ] || echo "$rc" >"$bad/roots/1/head.rc"
+            (cd "${bad%/*}" && RUNNER_TEMP="${bad%/*}" ROOTS=r python3 -I "$format") >/dev/null
+            jq -e '.status == "incomplete"' "$bad/comment/manifest.json"
+          done
+          echo "kustomize diff: fixture matches expected; Secret values hashed with the salt, keys ending in a newline included; fence outgrows content backticks; a no-op diff is marked unchanged; a missing base shows every root as added; colliding names, API versions and v1 vs core/v1 get distinct files and a split count mismatch fails the root; names over 200 bytes are hashed and still masked; a non-map Secret data is masked whole, and so is a Secret last-applied-configuration; kustomize stderr stays in the job log and never reaches the comment; a helm chart renders; a both-sides failure is shown but not changed; a broken or empty render, or a root with a missing or unknown rc, is incomplete, never no changes; a crashed formatter writes no status; a 3000-key diff is truncated under 65536 chars with the full diff kept; post matches only bot comments, keeps newer runs, never creates a no-change comment, warns when the API is down; both jobs derive the same key; comments only on same-repo pull_request and match on their own key"
 
   terraform-env-rejects-bad:
     runs-on: ubuntu-latest

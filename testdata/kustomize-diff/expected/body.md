@@ -1,23 +1,24 @@
 <!-- kustomize-diff:0123456789abcdef run:42 -->
 ### kustomize diff: `apps`
 
-10 changed, 4 failed on one side, 1 failed on both sides, 2 unchanged.
+11 changed, 4 failed on one side, 1 failed on both sides, 2 unchanged.
 
 | Root | Status | Resources |
 |---|---|---|
 | `apps/added` | root added | 1 added, 0 changed, 0 removed |
-| `apps/base-fail` | **base render failed**; head shown as all added | 1 added, 0 changed, 0 removed |
-| `apps/both-fail` | **render failed** (base and head) | |
+| `apps/base-fail` | **base render failed**; head shown as all added — see the `render` job log | 1 added, 0 changed, 0 removed |
+| `apps/both-fail` | **render failed** (base and head) — see the `render` job log | |
 | `apps/capital` | changed | 0 added, 1 changed, 0 removed |
 | `apps/changed` | changed | 2 added, 1 changed, 1 removed |
 | `apps/collide` | changed | 2 added, 2 changed, 0 removed |
 | `apps/fence` | changed | 0 added, 1 changed, 0 removed |
-| `apps/head-fail` | **head render failed** | |
+| `apps/head-fail` | **head render failed** — see the `render` job log | |
 | `apps/helm` | changed | 0 added, 1 changed, 0 removed |
-| `apps/leak-data` | **head render failed** | |
-| `apps/leak-literal` | **head render failed** | |
+| `apps/leak-data` | **head render failed** — see the `render` job log | |
+| `apps/leak-literal` | **head render failed** — see the `render` job log | |
 | `apps/removed` | root removed | 0 added, 0 changed, 1 removed |
 | `apps/secret` | changed | 0 added, 1 changed, 0 removed |
+| `apps/secret-nlkey` | root added | 1 added, 0 changed, 0 removed |
 | `apps/secret-str` | changed | 0 added, 1 changed, 0 removed |
 | `apps/yml` | changed | 0 added, 1 changed, 0 removed |
 
@@ -34,13 +35,6 @@
 ```
 </details>
 
-<details><summary>apps/base-fail: base render error</summary>
-
-```text
-Error: accumulating resources: accumulation err='accumulating resources from 'missing.yaml': evalsymlink failure on 'apps/base-fail/missing.yaml' : lstat apps/base-fail/missing.yaml: no such file or directory': must build at directory: not a valid directory: evalsymlink failure on 'apps/base-fail/missing.yaml' : lstat apps/base-fail/missing.yaml: no such file or directory
-```
-</details>
-
 <details><summary>apps/base-fail</summary>
 
 ```diff
@@ -53,13 +47,6 @@ Error: accumulating resources: accumulation err='accumulating resources from 'mi
 +kind: ConfigMap
 +metadata:
 +  name: base-fail
-```
-</details>
-
-<details><summary>apps/both-fail: head render error</summary>
-
-```text
-Error: accumulating resources: accumulation err='accumulating resources from 'missing.yaml': evalsymlink failure on 'apps/both-fail/missing.yaml' : lstat apps/both-fail/missing.yaml: no such file or directory': must build at directory: not a valid directory: evalsymlink failure on 'apps/both-fail/missing.yaml' : lstat apps/both-fail/missing.yaml: no such file or directory
 ```
 </details>
 
@@ -206,13 +193,6 @@ Error: accumulating resources: accumulation err='accumulating resources from 'mi
 ``````
 </details>
 
-<details><summary>apps/head-fail: head render error</summary>
-
-```text
-Error: accumulating resources: accumulation err='accumulating resources from 'missing.yaml': evalsymlink failure on 'apps/head-fail/missing.yaml' : lstat apps/head-fail/missing.yaml: no such file or directory': must build at directory: not a valid directory: evalsymlink failure on 'apps/head-fail/missing.yaml' : lstat apps/head-fail/missing.yaml: no such file or directory
-```
-</details>
-
 <details><summary>apps/helm</summary>
 
 ```diff
@@ -226,20 +206,6 @@ Error: accumulating resources: accumulation err='accumulating resources from 'mi
  kind: ConfigMap
  metadata:
    name: demo-greeting
-```
-</details>
-
-<details><summary>apps/leak-data: head render error</summary>
-
-```text
-Error: <object elided>: json: unsupported type: map[interface {}]interface {}
-```
-</details>
-
-<details><summary>apps/leak-literal: head render error</summary>
-
-```text
-Error: loading KV pairs: literal source <object elided>
 ```
 </details>
 
@@ -277,6 +243,28 @@ Error: loading KV pairs: literal source <object elided>
  stringData:
 -  token: sha256:0004041e5408
 +  token: sha256:d59aeb4dcd3b
+```
+</details>
+
+<details><summary>apps/secret-nlkey</summary>
+
+```diff
+--- a/apps/secret-nlkey/_v1_Secret__newline-key.yaml
++++ b/apps/secret-nlkey/_v1_Secret__newline-key.yaml
+@@ -0,0 +1,13 @@
++apiVersion: v1
++data:
++  ? |
++    k
++  : sha256:1ff0229e384b
++  ok: sha256:a5512fdaa915
++kind: Secret
++metadata:
++  name: newline-key
++stringData:
++  ? |
++    blockkey
++  : sha256:9ba8d1b04b2e
 ```
 </details>
 

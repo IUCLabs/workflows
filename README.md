@@ -168,31 +168,36 @@ alpha plugins stay off. A build that fails or exceeds 5 minutes is retried
 once. yq splits the output into one file per resource,
 `<group>_<version>_<kind>_<namespace>_<name>.yaml` (empty group for the core
 group, so `v1` and `core/v1` stay distinct; empty namespace when
-cluster-scoped; every field percent-encoded outside `[A-Za-z0-9.-]`); a root
-whose file count differs from its resource count, because two names still
-collide, is marked failed. Every `Secret` `data`/`stringData` value and its
+cluster-scoped; every field percent-encoded outside `[A-Za-z0-9.-]`); a name
+over 200 bytes becomes its first 180 bytes, `_` and 12 hex digits of its
+sha256. A root whose file count differs from its resource count, because two
+names still collide, is marked failed. Every `Secret` `data`/`stringData` value and its
 `kubectl.kubernetes.io/last-applied-configuration` annotation are replaced by
 `sha256:` and 12 hex digits of a hash salted per run, so equal values still
-compare equal across base and head; a `data` or `stringData` that is not a map
-is replaced whole. `diff -ruN` then runs per root.
+compare equal across base and head; a `data` or `stringData` that is not a map,
+or that still holds anything but such hashes after masking, is replaced whole.
+Only `Secret` `data`/`stringData` values are masked (keys are not): a value
+copied out of them into a non-Secret resource or another field (e.g. by
+kustomize `replacements`) shows in the diff. `diff -ruN` then runs per root.
 
 With `enable_helm`, kustomize inflates charts into each kustomization's
 `helmGlobals.chartHome` (default `charts/` beside it), so roots that share a
 base with `helmCharts` can race on that dir when built in parallel; vendor the
 charts into the repo or set `parallelism: 1`.
 
-The body (a hidden marker, a table of changed and failed roots, one
-`<details>` per changed root with a `diff` block, and the last 20 stderr lines
-of each failed render, with Go value dumps and `secretGenerator` literal
-sources replaced by `<object elided>`) goes to the job summary and, with the full
+The body (a hidden marker, a table of changed and failed roots, and one
+`<details>` per changed root with a `diff` block) goes to the job summary and, with the full
 untruncated `full.diff`, to the `kustomize-diff-<run id>-<key>` artifact
 (1-day retention). The body is kept under GitHub's 65,536-character comment
 limit, with a pointer to that artifact when diffs are cut. The result is
-advisory: a render failure on either side is reported and the job stays green;
-a failed base with a good head shows the head as all added, and a root that
-fails on both base and head is listed but does not count as a change. A tool
-download or checksum failure fails `render`, and so does an incomplete render
-(the render step did not finish, or no roots were found), which is reported as
+advisory: a render failure on either side is reported and the job stays green.
+kustomize and helm errors can quote Secret values, so a failed root says only
+which side failed; its stderr is printed to the `render` job log alone, never
+to the summary, artifact or comment. A failed base with a good head shows the
+head as all added, and a root that fails on both base and head is listed but
+does not count as a change. A tool download or checksum failure fails
+`render`, and so does an incomplete render (the render step did not finish, no
+roots were found, or a root has no render result), which is reported as
 "Render incomplete", never as no changes.
 
 On `pull_request` from the same repo, `comment` upserts one comment per
