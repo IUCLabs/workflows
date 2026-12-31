@@ -550,6 +550,119 @@ jobs:
           [ "$guards" = "$e{{ runner.temp }}"$'\ntrue\ntrue\n'"$e{{ steps.artifact.outcome == 'success' }}" ]
           echo "plan comments: fixture matches expected with secrets redacted; a 1-char secret leaves marker and footer intact; list heredocs keep YAML dashes; a retried unit is not failed; control characters forge no unit or summary; a failed dir with no unit output still uploads its manifest; an init failure marks every environments_dir failed; comment_no_changes false writes a manifest listing no-changes units; empty and broken logs post nothing; 3000-resource plan truncated under 65536 chars; post warns and exits 0 when the API is down and notices when there is nothing to post; both jobs derive the same per-caller artifact name; the formatter runs from runner.temp and a failed name step skips upload and download"
 
+  kustomize-diff:
+    uses: ./.github/workflows/kustomize-diff.yml # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ form
+    # the called comment job declares pull-requests: write to post the diff comment
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      working_directory: testdata/kustomize-diff/head
+      base_working_directory: testdata/kustomize-diff/base
+      roots: apps
+      ca_file: ""
+
+  kustomize-diff-format:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install pinned tools
+        run: |
+          w=.github/workflows/kustomize-diff.yml
+          yq '.jobs.render.steps[] | select(.name == "install kustomize, helm and yq") | .run' "$w" >"$RUNNER_TEMP/install.sh"
+          d() { yq ".on.workflow_call.inputs.$1.default" "$w"; }
+          DOWNLOAD_BASE=$(d download_base) HELM_DOWNLOAD_BASE=$(d helm_download_base) \
+            KUSTOMIZE_VERSION=$(d kustomize_version) KUSTOMIZE_SHA256=$(d kustomize_sha256) \
+            HELM_VERSION=$(d helm_version) HELM_SHA256=$(d helm_sha256) \
+            YQ_VERSION=$(d yq_version) YQ_SHA256=$(d yq_sha256) \
+            ENABLE_HELM=true CA_FILE="" bash -e "$RUNNER_TEMP/install.sh"
+      - name: render and format fixtures
+        run: |
+          w=.github/workflows/kustomize-diff.yml
+          t=testdata/kustomize-diff
+          render="$RUNNER_TEMP/render.sh"
+          format="$RUNNER_TEMP/format.py"
+          post="$RUNNER_TEMP/post.py"
+          kustomize version
+          yq --version
+          helm version --short
+          yq '.jobs.render.steps[] | select(.name == "render") | .run' "$w" >"$render"
+          yq '.jobs.render.steps[] | select(.name == "format kustomize diff") | .run' "$w" >"$format"
+          yq 'explode(.) | .jobs.comment.steps[] | select(.name == "post kustomize diff comment") | .run' "$w" >"$post"
+          export GITHUB_SERVER_URL=https://github.com GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=42 HEAD_SHA=0123456789abcdef \
+            KEY=0123456789abcdef ARTIFACT=kustomize-diff-42-0123456789abcdef SECRET_SALT=fixture \
+            PARALLELISM=4 ROOT_TIMEOUT=1m ENABLE_HELM=false HELM_KUBE_VERSION=""
+          kd() {
+            mkdir -p "$1"
+            RUNNER_TEMP="$1" BASE_DIR="$2" HEAD_DIR="$3" ROOTS="$4" bash -eo pipefail "$render"
+            (cd "$1" && RUNNER_TEMP="$1" ROOTS="$4" python3 -I "$format")
+          }
+          kd "$RUNNER_TEMP/fixture" "$t/base" "$t/head" apps
+          c="$RUNNER_TEMP/fixture/kustomize-diff/comment"
+          diff -r "$t/expected" "$c"
+          if grep -rE 'plaintext|cGxhaW50ZXh0' "$c"; then echo "::error::Secret value left in the diff"; exit 1; fi
+          grep -qx '``````diff' "$c/body.md"
+          SECRET_SALT=other kd "$RUNNER_TEMP/salted" "$t/base" "$t/head" apps >/dev/null
+          if grep -q 'sha256:294095115732' "$RUNNER_TEMP/salted/kustomize-diff/comment/full.diff"; then echo "::error::Secret hash ignores the salt"; exit 1; fi
+          kd "$RUNNER_TEMP/noop" "$t/head" "$t/head" $'apps/noop\n  apps/secret/\n\napps/changed'
+          grep -qx 'No rendered changes across 3 roots.' "$RUNNER_TEMP/noop/kustomize-diff/comment/body.md"
+          jq -e '.changed == false' "$RUNNER_TEMP/noop/kustomize-diff/comment/manifest.json"
+          kd "$RUNNER_TEMP/no-base" "" "$t/head" apps
+          [ "$(grep -c 'base render failed\*\*; head shown as all added' "$RUNNER_TEMP/no-base/kustomize-diff/comment/body.md")" = 6 ]
+          grep -qx 'base revision unavailable' "$RUNNER_TEMP/no-base/kustomize-diff/comment/body.md"
+          kd "$RUNNER_TEMP/new-dir" "$t/missing" "$t/head" apps
+          [ "$(grep -c '| root added |' "$RUNNER_TEMP/new-dir/kustomize-diff/comment/body.md")" = 6 ]
+          big="$RUNNER_TEMP/big-tree"
+          mkdir -p "$big/base/r" "$big/head/r"
+          for s in base head; do
+            printf 'resources:\n  - cm.yaml\n' >"$big/$s/r/kustomization.yaml"
+            awk -v s="$s" 'BEGIN { print "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: big\ndata:"
+              for (i = 0; i < 3000; i++) printf "  k%04d: %s-%040d\n", i, s, i }' >"$big/$s/r/cm.yaml"
+          done
+          kd "$RUNNER_TEMP/big" "$big/base" "$big/head" r
+          c="$RUNNER_TEMP/big/kustomize-diff/comment"
+          [ "$(python3 -c 'import sys; print(len(open(sys.argv[1]).read()))' "$c/body.md")" -le 65536 ]
+          # shellcheck disable=SC2016
+          grep -qF 'Truncated: the full diff is in the `kustomize-diff-42-0123456789abcdef` artifact of [run 42](https://github.com/o/r/actions/runs/42).' "$c/body.md"
+          [ "$(grep -c '^+  k' "$c/full.diff")" = 3000 ]
+          grep -qxF '<sub>run [42](https://github.com/o/r/actions/runs/42) · commit 0123456</sub>' <<<"$(tail -n1 "$c/body.md")"
+          python3 -I - "$post" <<'EOF'
+          import importlib.util
+          import sys
+
+          spec = importlib.util.spec_from_file_location("post", sys.argv[1])
+          post = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(post)
+          bot = {"login": "github-actions[bot]", "type": "Bot"}
+          human = {"login": "github-actions[bot]", "type": "User"}
+          comments = [
+              {"id": 1, "user": human, "body": "<!-- kustomize-diff:k run:1 -->\nx"},
+              {"id": 2, "user": bot, "body": "<!-- kustomize-diff:other run:1 -->\nx"},
+              {"id": 3, "user": bot, "body": "<!-- kustomize-diff:k run:40 -->\nx"},
+          ]
+          assert post.action(comments, "k", 42, True) == ("PATCH", 3)
+          assert post.action(comments, "k", 42, False) == ("PATCH", 3)
+          assert post.action(comments, "k", 39, True) == ("SKIP", 3)
+          assert post.action(comments[:2], "k", 42, True) == ("POST", None)
+          assert post.action(comments[:2], "k", 42, False) == ("NONE", None)
+          assert post.parse("<!-- kustomize-diff:k run:4*** -->") == (None, 0)
+          body = post.fit("x" * 70000, "https://example/run")
+          assert len(body) == 65536 and body.endswith("artifact.\n"), len(body)
+          assert post.fit("short", "u") == "short"
+          print("post: bot-only match, newer run skipped, no-change run never posts a new comment, oversize body capped at 65536")
+          EOF
+          out=$(GITHUB_API_URL=http://127.0.0.1:9 GH_TOKEN=x PR_NUMBER=1 COMMENT_DIR="$RUNNER_TEMP/fixture/kustomize-diff/comment" python3 -I "$post")
+          grep -q '^::warning::kustomize diff comment not posted:' <<<"$out"
+          out=$(GITHUB_API_URL=http://127.0.0.1:9 GH_TOKEN=x PR_NUMBER=1 COMMENT_DIR="$RUNNER_TEMP/missing" python3 -I "$post")
+          [ "$out" = '::notice::no kustomize diff to post' ]
+          yq '.jobs.render.steps[] | select(.name == "kustomize diff key") | .run' "$w" >"$RUNNER_TEMP/key.sh"
+          yq 'explode(.) | .jobs.comment.steps[] | select(.name == "kustomize diff key") | .run' "$w" | diff "$RUNNER_TEMP/key.sh" -
+          echo "kustomize diff: fixture matches expected; Secret values hashed with the salt; fence outgrows content backticks; a no-op diff is marked unchanged; a missing base shows every root as added; a 3000-key diff is truncated under 65536 chars with the full diff kept; post matches only bot comments, keeps newer runs, never creates a no-change comment, warns when the API is down; both jobs derive the same key"
+
   terraform-env-rejects-bad:
     runs-on: ubuntu-latest
     permissions:

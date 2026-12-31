@@ -1,0 +1,529 @@
+# kustomize build of every root at the PR base and head, diffed per resource and published as a job summary, an artifact and one sticky PR comment. Callers grant `contents: read` and `pull-requests: write` (comment job only).
+name: kustomize-diff
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: Runner label.
+        type: string
+        default: ubuntu-latest
+      working_directory:
+        description: Directory, relative to the repo root, that roots are relative to.
+        type: string
+        default: .
+      roots:
+        description: Newline-separated dirs, relative to working_directory, searched recursively; every dir holding a kustomization.yaml is a root.
+        type: string
+        default: .
+      base_working_directory:
+        description: Repo dir used as the base tree instead of working_directory at HEAD's first parent; empty diffs against the parent commit.
+        type: string
+        default: ""
+      enable_helm:
+        description: Pass --enable-helm to kustomize build and install helm.
+        type: boolean
+        default: false
+      helm_kube_version:
+        description: With enable_helm, --helm-kube-version; empty leaves helm's default.
+        type: string
+        default: ""
+      kustomize_version:
+        description: kustomize version.
+        type: string
+        default: 5.8.1
+      kustomize_sha256:
+        description: sha256 of kustomize_v<version>_linux_amd64.tar.gz.
+        type: string
+        default: 029a7f0f4e1932c52a0476cf02a0fd855c0bb85694b82c338fc648dcb53a819d
+      helm_version:
+        description: Helm version, installed only with enable_helm.
+        type: string
+        default: 4.1.4
+      helm_sha256:
+        description: sha256 of helm-v<version>-linux-amd64.tar.gz.
+        type: string
+        default: 70b2c30a19da4db264dfd68c8a3664e05093a361cefd89572ffb36f8abfa3d09
+      yq_version:
+        description: mikefarah/yq version.
+        type: string
+        default: 4.53.3
+      yq_sha256:
+        description: sha256 of yq_linux_amd64.
+        type: string
+        default: fa52a4e758c63d38299163fbdd1edfb4c4963247918bf9c1c5d31d84789eded4
+      download_base:
+        description: Base URL that `<owner>/<repo>/releases/download/<tag>/<file>` is appended to for kustomize and yq; https, no trailing slash.
+        type: string
+        default: https://github.com
+      helm_download_base:
+        description: Base URL that `helm-v<version>-linux-amd64.tar.gz` is appended to; https, no trailing slash.
+        type: string
+        default: https://get.helm.sh
+      ca_file:
+        description: Internal CA appended to the system bundle, used for the tool downloads and exported as SSL_CERT_FILE and GIT_SSL_CAINFO; empty skips.
+        type: string
+        default: /etc/vault-ca/ca.crt
+      parallelism:
+        description: kustomize builds run at once.
+        type: number
+        default: 4
+      timeout_minutes:
+        description: Timeout of the render job.
+        type: number
+        default: 20
+      comment:
+        description: On pull_request, upsert one PR comment with the diff.
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  render:
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # the PR merge commit's first parent is the base it was merged onto
+          fetch-depth: 2
+      - name: install kustomize, helm and yq
+        run: |
+          re='^https://[^/?#[:space:]]+(/[^?#[:space:]]*[^/?#[:space:]])?$'
+          for b in "$DOWNLOAD_BASE" "$HELM_DOWNLOAD_BASE"; do
+            if ! [[ $b =~ $re ]]; then echo "::error::download_base and helm_download_base must be https:// URLs with no trailing slash, got '$b'"; exit 1; fi
+          done
+          bin="$RUNNER_TEMP/bin"
+          dl="$RUNNER_TEMP/dl"
+          mkdir -p "$bin" "$dl"
+          if [ -n "$CA_FILE" ]; then
+            cat /etc/ssl/certs/ca-certificates.crt "$CA_FILE" >"$RUNNER_TEMP/ca-bundle.crt"
+            for v in SSL_CERT_FILE GIT_SSL_CAINFO; do echo "$v=$RUNNER_TEMP/ca-bundle.crt" >>"$GITHUB_ENV"; done
+          fi
+          fetch() {
+            curl -fsSL --retry 3 ${CA_FILE:+--cacert "$RUNNER_TEMP/ca-bundle.crt"} -o "$dl/$1" "$2"
+            echo "$3  $dl/$1" | sha256sum -c -
+          }
+          fetch kustomize.tar.gz "$DOWNLOAD_BASE/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv${KUSTOMIZE_VERSION}/kustomize_v${KUSTOMIZE_VERSION}_linux_amd64.tar.gz" "$KUSTOMIZE_SHA256"
+          tar -xzf "$dl/kustomize.tar.gz" -C "$bin" kustomize
+          fetch yq "$DOWNLOAD_BASE/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64" "$YQ_SHA256"
+          install -m0755 "$dl/yq" "$bin/yq"
+          if [ "$ENABLE_HELM" = true ]; then
+            fetch helm.tar.gz "$HELM_DOWNLOAD_BASE/helm-v${HELM_VERSION}-linux-amd64.tar.gz" "$HELM_SHA256"
+            tar -xzf "$dl/helm.tar.gz" -C "$bin" --strip-components=1 linux-amd64/helm
+          fi
+          echo "$bin" >>"$GITHUB_PATH"
+        env:
+          DOWNLOAD_BASE: ${{ inputs.download_base }}
+          HELM_DOWNLOAD_BASE: ${{ inputs.helm_download_base }}
+          KUSTOMIZE_VERSION: ${{ inputs.kustomize_version }}
+          KUSTOMIZE_SHA256: ${{ inputs.kustomize_sha256 }}
+          HELM_VERSION: ${{ inputs.helm_version }}
+          HELM_SHA256: ${{ inputs.helm_sha256 }}
+          YQ_VERSION: ${{ inputs.yq_version }}
+          YQ_SHA256: ${{ inputs.yq_sha256 }}
+          ENABLE_HELM: ${{ inputs.enable_helm }}
+          CA_FILE: ${{ inputs.ca_file }}
+      - name: base tree
+        id: base
+        continue-on-error: true
+        run: |
+          if [ -n "$BASE_WORKING_DIRECTORY" ]; then
+            echo "tree=$GITHUB_WORKSPACE/$BASE_WORKING_DIRECTORY" >>"$GITHUB_OUTPUT"
+          elif git worktree add --detach "$RUNNER_TEMP/kustomize-diff-base" HEAD^1; then
+            echo "tree=$RUNNER_TEMP/kustomize-diff-base/$WORKING_DIRECTORY" >>"$GITHUB_OUTPUT"
+          else
+            echo "::warning::HEAD has no parent to diff against; every root is shown as added"
+          fi
+        env:
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          BASE_WORKING_DIRECTORY: ${{ inputs.base_working_directory }}
+      - name: kustomize diff key
+        id: key
+        run: &key-script |
+          sum=$(printf '%s\n%s' "$WORKING_DIRECTORY" "$ROOTS" | sha256sum)
+          echo "key=${sum:0:16}" >>"$GITHUB_OUTPUT"
+          echo "artifact=kustomize-diff-$GITHUB_RUN_ID-${sum:0:16}" >>"$GITHUB_OUTPUT"
+        env: &key-env
+          WORKING_DIRECTORY: ${{ inputs.working_directory }}
+          ROOTS: ${{ inputs.roots }}
+      - name: render
+        continue-on-error: true
+        run: |
+          export LC_ALL=C OUT="$RUNNER_TEMP/kustomize-diff"
+          mkdir -p "$OUT/roots"
+          HEAD_TREE=$(realpath -e "$HEAD_DIR")
+          BASE_TREE=""
+          if [ -d "$BASE_DIR" ]; then
+            BASE_TREE=$(realpath -e "$BASE_DIR")
+          elif [ -n "$BASE_DIR" ]; then
+            # working_directory is new in this PR, so every root is added
+            BASE_TREE="$OUT/empty-base"
+            mkdir -p "$BASE_TREE"
+          fi
+          printf '%s' "$HEAD_TREE" >"$OUT/head.tree"
+          printf '%s' "$BASE_TREE" >"$OUT/base.tree"
+          # a per-run salt keeps Secret hashes comparable within the run but not guessable from the comment
+          SALT=${SECRET_SALT:-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')}
+          SPLIT=$(cat <<'EOF'
+          [((.apiVersion // "") | sub("/?[^/]*$"; "") | select(. != "")) // "core", ((select(has("kind")) | .kind) // ""), ((.metadata | select(has("namespace")) | .namespace) // ""), ((.metadata | select(has("name")) | .name) // "")] | join("_") | sub("[^A-Za-z0-9._-]"; "-") + ".yaml"
+          EOF
+          )
+          export HEAD_TREE BASE_TREE SALT SPLIT ENABLE_HELM HELM_KUBE_VERSION ROOT_TIMEOUT
+
+          list() {
+            local r
+            while IFS= read -r r; do
+              r=$(sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s#(.)/+$#\1#' <<<"$r")
+              [ -n "$r" ] && [ -d "$1/$r" ] || continue
+              env -C "$1" find "$r" -name .git -prune -o -name kustomization.yaml -type f -printf '%h\0'
+            done <<<"$ROOTS"
+          }
+
+          mask() {
+            local f field kb vb k h
+            for f in "$1"/core_Secret_*.yaml; do
+              [ -e "$f" ] || continue
+              while read -r field kb vb; do
+                k=$(base64 -d <<<"$kb")
+                h=$(printf '%s%s' "$SALT" "$vb" | sha256sum)
+                F=$field K=$k H="sha256:${h:0:12}" yq -i '.[strenv(F)][strenv(K)] = strenv(H)' "$f" || return 1
+              done < <(yq '(.data // {} | to_entries | .[] | "data " + (.key | @base64) + " " + (.value | tostring | @base64)), (.stringData // {} | to_entries | .[] | "stringData " + (.key | @base64) + " " + (.value | tostring | @base64))' "$f")
+            done
+          }
+
+          render() {
+            local d="$OUT/roots/$1" side=$2 tree root rc=1 args=(build)
+            if [ "$side" = base ]; then tree=$BASE_TREE; else tree=$HEAD_TREE; fi
+            root=$(<"$d/root")
+            mkdir -p "$d/$side"
+            if [ -z "$tree" ]; then
+              echo "base revision unavailable" >"$d/$side.err"
+            elif [ ! -f "$tree/$root/kustomization.yaml" ]; then
+              echo absent >"$d/$side.rc"
+              return 0
+            else
+              if [ "$ENABLE_HELM" = true ]; then
+                args+=(--enable-helm)
+                if [ -n "$HELM_KUBE_VERSION" ]; then args+=(--helm-kube-version "$HELM_KUBE_VERSION"); fi
+              fi
+              # one retry absorbs a transient non-2xx from a remote resource or chart
+              for _ in 1 2; do
+                timeout "$ROOT_TIMEOUT" kustomize "${args[@]}" "$tree/$root" >"$d/$side.yaml" 2>"$d/$side.err" && { rc=0; break; }
+                [ $? != 124 ] || echo "kustomize build timed out after $ROOT_TIMEOUT" >>"$d/$side.err"
+              done
+            fi
+            if [ "$rc" = 0 ] && ! { env -C "$d/$side" yq -N -s "$SPLIT" "$d/$side.yaml" && mask "$d/$side"; } 2>>"$d/$side.err"; then rc=1; fi
+            if [ "$rc" != 0 ]; then find "$d/$side" -mindepth 1 -delete; fi
+            echo "$rc" >"$d/$side.rc"
+          }
+          export -f mask render
+
+          n=0
+          while IFS= read -r -d '' r; do
+            n=$((n + 1))
+            mkdir -p "$OUT/roots/$n"
+            printf '%s' "$r" >"$OUT/roots/$n/root"
+          done < <({ if [ -n "$BASE_TREE" ]; then list "$BASE_TREE"; fi; list "$HEAD_TREE"; } | sed -z 's#^\./##' | sort -zu)
+          echo "$n roots"
+          for ((i = 1; i <= n; i++)); do printf '%s\0base\0%s\0head\0' "$i" "$i"; done | xargs -0 -r -n2 -P "$PARALLELISM" bash -c 'render "$@"' _
+          for ((i = 1; i <= n; i++)); do
+            d="$OUT/roots/$i"
+            [ "$(<"$d/head.rc")" != 1 ] || continue
+            rc=0
+            env -C "$d" diff -ruN base head >"$d/diff" || rc=$?
+            [ "$rc" -le 1 ] || echo "::warning::diff failed for $(<"$d/root")"
+          done
+        env:
+          HEAD_DIR: ${{ github.workspace }}/${{ inputs.working_directory }}
+          BASE_DIR: ${{ steps.base.outputs.tree }}
+          ROOTS: ${{ inputs.roots }}
+          ENABLE_HELM: ${{ inputs.enable_helm }}
+          HELM_KUBE_VERSION: ${{ inputs.helm_kube_version }}
+          PARALLELISM: ${{ inputs.parallelism }}
+          ROOT_TIMEOUT: 5m
+      - name: format kustomize diff
+        continue-on-error: true
+        working-directory: ${{ runner.temp }}
+        shell: python3 {0}
+        env:
+          KEY: ${{ steps.key.outputs.key }}
+          ARTIFACT: ${{ steps.key.outputs.artifact }}
+          ROOTS: ${{ inputs.roots }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          import json
+          import os
+          import re
+          import shutil
+          from pathlib import Path
+
+          LIMIT = 65000
+          TAIL = 20
+          UNSAFE = re.compile(r"[^A-Za-z0-9._/@+=,:~ -]")
+
+          root = Path(os.environ["RUNNER_TEMP"]) / "kustomize-diff"
+          out = root / "comment"
+          run_id = os.environ["GITHUB_RUN_ID"]
+          run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
+          footer = f"<sub>run [{run_id}]({run_url}) · commit {os.environ['HEAD_SHA'][:7]}</sub>\n"
+
+
+          def safe(s):
+              return UNSAFE.sub("_", s)
+
+
+          def read(p):
+              return p.read_bytes().decode(errors="replace") if p.exists() else ""
+
+
+          def block(text, info, summary):
+              f = "`" * max([3] + [len(m) + 1 for m in re.findall(r"`+", text)])
+              return f"<details><summary>{summary}</summary>\n\n{f}{info}\n{text}\n{f}\n</details>\n\n"
+
+
+          def rewrite(diff, name):
+              prefix = "" if name == "." else name + "/"
+              lines, hdr = [], 0
+              for l in diff.split("\n"):
+                  if l.startswith("diff -ruN "):
+                      hdr = 2
+                      continue
+                  if hdr == 2 and l.startswith("--- base/"):
+                      l, hdr = "--- a/" + prefix + l[9:].split("\t", 1)[0], 1
+                  elif hdr == 1 and l.startswith("+++ head/"):
+                      l, hdr = "+++ b/" + prefix + l[9:].split("\t", 1)[0], 0
+                  else:
+                      hdr = 0
+                  lines.append(l)
+              return "\n".join(lines).rstrip("\n")
+
+
+          def tail(err, trees):
+              for t in trees:
+                  if t:
+                      err = err.replace(t + "/", "")
+              return "\n".join(l[:500] for l in err.rstrip("\n").split("\n")[-TAIL:]) or "(no output)"
+
+
+          def counts(d):
+              base = {p.name: p.read_bytes() for p in (d / "base").glob("*.yaml")}
+              head = {p.name: p.read_bytes() for p in (d / "head").glob("*.yaml")}
+              changed = sum(1 for k in head.keys() & base.keys() if head[k] != base[k])
+              return f"{len(head.keys() - base.keys())} added, {changed} changed, {len(base.keys() - head.keys())} removed"
+
+
+          def main():
+              trees = [read(root / "base.tree"), read(root / "head.tree")]
+              out.mkdir(parents=True, exist_ok=True)
+              rows, details, diffs = [], [], []
+              unchanged = failed = 0
+              for d in sorted((p for p in (root / "roots").iterdir() if p.is_dir()), key=lambda p: int(p.name)):
+                  name = read(d / "root")
+                  b, h = read(d / "base.rc").strip(), read(d / "head.rc").strip()
+                  title = safe(name)
+                  if h == "1":
+                      failed += 1
+                      status = "**render failed** (base and head)" if b == "1" else "**head render failed**"
+                      rows.append(f"| `{title}` | {status} | |\n")
+                      details.append(("text", block(tail(read(d / "head.err"), trees), "text", f"{title}: head render error")))
+                      print(f"::warning::{name}: {status.replace('*', '')}")
+                      continue
+                  diff = rewrite(read(d / "diff"), name)
+                  if b == "1":
+                      failed += 1
+                      status = "**base render failed**; head shown as all added" if h == "0" else "**base render failed**; root removed"
+                      rows.append(f"| `{title}` | {status} | {counts(d) if h == '0' else ''} |\n")
+                      details.append(("text", block(tail(read(d / "base.err"), trees), "text", f"{title}: base render error")))
+                      print(f"::warning::{name}: {status.replace('*', '')}")
+                  elif not diff:
+                      unchanged += 1
+                      continue
+                  else:
+                      status = "root added" if b == "absent" else "root removed" if h == "absent" else "changed"
+                      rows.append(f"| `{title}` | {status} | {counts(d)} |\n")
+                      print(f"{name}: {status}")
+                  if diff:
+                      diffs.append(diff + "\n")
+                      details.append(("diff", title, diff))
+              heading = safe(", ".join(r.strip() for r in os.environ.get("ROOTS", "").split("\n") if r.strip()))
+              head = f"<!-- kustomize-diff:{os.environ['KEY']} run:{run_id} -->\n### kustomize diff: `{heading}`\n\n"
+              parts = []
+              if not rows:
+                  head += f"No rendered changes across {unchanged} roots.\n\n"
+              else:
+                  head += f"{len(rows) - failed} changed, {failed} failed to render, {unchanged} unchanged.\n\n| Root | Status | Resources |\n|---|---|---|\n"
+                  parts = [("text", r) for r in rows] + [("text", "\n")] + details
+              body, used, cut = head, len(head) + len(footer) + 400, False
+              for p in parts:
+                  s = p[1] if p[0] == "text" else block(p[2], "diff", p[1])
+                  if used + len(s) <= LIMIT:
+                      body += s
+                      used += len(s)
+                      continue
+                  cut = True
+                  if p[0] == "diff":
+                      kept, size = [], used + len(block("...", "diff", p[1]))
+                      for l in p[2].split("\n"):
+                          if size + len(l) + 1 > LIMIT:
+                              break
+                          kept.append(l)
+                          size += len(l) + 1
+                      if kept:
+                          body += block("\n".join(kept + ["..."]), "diff", p[1])
+                  break
+              if cut:
+                  body += f"Truncated: the full diff is in the `{os.environ['ARTIFACT']}` artifact of [run {run_id}]({run_url}).\n\n"
+              body += footer
+              (out / "body.md").write_text(body)
+              (out / "full.diff").write_text("".join(diffs))
+              (out / "manifest.json").write_text(json.dumps({"key": os.environ["KEY"], "changed": bool(rows)}) + "\n")
+
+
+          try:
+              main()
+          except Exception as e:
+              shutil.rmtree(out, ignore_errors=True)
+              print(f"::warning::kustomize diff not formatted: {type(e).__name__}: {e}")
+      - name: job summary
+        continue-on-error: true
+        run: cat "$RUNNER_TEMP/kustomize-diff/comment/body.md" >>"$GITHUB_STEP_SUMMARY"
+      - name: upload kustomize diff
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.key.outputs.artifact }}
+          path: ${{ runner.temp }}/kustomize-diff/comment/
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 1
+
+  comment:
+    needs: [render]
+    concurrency:
+      group: kustomize-diff-comment-${{ github.repository }}-${{ github.event.pull_request.number }}-${{ inputs.working_directory }}-${{ toJSON(inputs.roots) }}
+      cancel-in-progress: false
+    if: ${{ !cancelled() && inputs.comment && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.render.result != 'skipped' }}
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: kustomize diff key
+        id: key
+        continue-on-error: true
+        run: *key-script
+        env: *key-env
+      - id: download
+        if: ${{ steps.key.outcome == 'success' }}
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ steps.key.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/kustomize-diff-comment
+      - name: post kustomize diff comment
+        if: ${{ steps.download.outcome == 'success' }}
+        continue-on-error: true
+        shell: python3 {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMENT_DIR: ${{ runner.temp }}/kustomize-diff-comment
+        run: |
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          MARKER = re.compile(r"^<!-- kustomize-diff:(\S+) run:(\d+) -->$")
+          LIMIT = 65536
+
+
+          def parse(body):
+              m = MARKER.match((body or "").split("\n", 1)[0])
+              return (m.group(1), int(m.group(2))) if m else (None, 0)
+
+
+          def ours(c):
+              u = c.get("user") or {}
+              return u.get("login") == "github-actions[bot]" and u.get("type") == "Bot"
+
+
+          def action(comments, key, run_id, changed):
+              for c in comments:
+                  k, run = parse(c.get("body"))
+                  if k == key and ours(c):
+                      return ("SKIP" if run > run_id else "PATCH"), c["id"]
+              return ("POST" if changed else "NONE"), None
+
+
+          def fit(body, run_url):
+              if len(body) <= LIMIT:
+                  return body
+              note = f"\n\nTruncated: the full diff is in the [run]({run_url}) artifact.\n"
+              return body[:LIMIT - len(note)] + note
+
+
+          def why(e):
+              if isinstance(e, urllib.error.HTTPError):
+                  return f"HTTP {e.code} {e.reason}; callers grant pull-requests: write"
+              if isinstance(e, urllib.error.URLError):
+                  return str(e.reason)
+              return f"{type(e).__name__}: {e}"
+
+
+          def main():
+              api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}"
+              run_id = int(os.environ["GITHUB_RUN_ID"])
+              run_url = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
+              pr = os.environ["PR_NUMBER"]
+              headers = {
+                  "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  "Accept": "application/vnd.github+json",
+                  "Content-Type": "application/json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              }
+
+              def call(method, url, body=None):
+                  data = None if body is None else json.dumps({"body": body}).encode()
+                  req = urllib.request.Request(url, data=data, method=method, headers=headers)
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return json.load(r)
+
+              d = Path(os.environ["COMMENT_DIR"])
+              if not (d / "body.md").exists():
+                  print("::notice::no kustomize diff to post")
+                  return
+              body = fit((d / "body.md").read_text(), run_url)
+              manifest = json.loads((d / "manifest.json").read_text())
+              comments, page = [], 1
+              while True:
+                  batch = call("GET", f"{api}/issues/{pr}/comments?per_page=100&page={page}")
+                  comments += batch
+                  if len(batch) < 100:
+                      break
+                  page += 1
+              method, cid = action(comments, manifest["key"], run_id, manifest["changed"])
+              if method == "NONE":
+                  print("no rendered changes and no earlier comment; nothing posted")
+              elif method == "SKIP":
+                  print(f"comment {cid} is from a newer run; left as is")
+              elif method == "PATCH":
+                  print(call("PATCH", f"{api}/issues/comments/{cid}", body)["html_url"])
+              else:
+                  print(call("POST", f"{api}/issues/{pr}/comments", body)["html_url"])
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except Exception as e:
+                  print(f"::warning::kustomize diff comment not posted: {why(e)}")
