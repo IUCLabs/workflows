@@ -9,6 +9,7 @@ action is pinned by commit SHA; Dependabot bumps them weekly.
 | `actions.yml` | `lint` (actionlint, with shellcheck on `run:` blocks) and `audit` (zizmor) |
 | `go-ci.yml` | `lint` (go vet, optional golangci-lint), `test` (optional coverage gate) and `build` jobs |
 | `terraform.yml` | `fmt`, `tflint`, `validate`, a lock-free terragrunt `plan`, and `apply` on push to the default branch, queued per repo |
+| `kustomize-diff.yml` | `kustomize build` of every root at the PR base and head, diffed per resource into a job summary, an artifact and one sticky PR comment |
 | `release-goreleaser.yml` | goreleaser release: whatever `.goreleaser.yml` builds (RPMs, raw binaries), checksums signed via the Vault gpg engine, and (unless `image: false`) the `ghcr.io/iuclabs/<repo>:<tag>` image |
 | `release-vault-plugin.yml` | Deprecated, removed in v0.2.0: wrapper that calls `release-goreleaser.yml` |
 | `release-terraform-provider.yml` | goreleaser release, then PUTs the linux_amd64 zip to the artifactapi `terraform-unkin` registry |
@@ -37,6 +38,7 @@ what branch protection requires.
 | `actions` | `actions.yml` | `actions / lint`, `actions / audit` |
 | `go` | `go-ci.yml` | `go / lint`, `go / test`, `go / build` |
 | `terraform` | `terraform.yml` | `terraform / fmt`, `terraform / tflint`, `terraform / validate`, `terraform / plan`, `terraform / apply` |
+| `kustomize` | `kustomize-diff.yml` | `kustomize / render`, `kustomize / comment` |
 | `image` | `container-image.yml` | `image / distros`, `image / build (<distro>)`; tag runs: `image / push (<distro>)` |
 
 ## Inputs
@@ -142,6 +144,90 @@ warn and never fail the plan.
 Secret `tf_env` takes the same `KEY=value` lines, masked, and reaches only
 `plan` and `apply`; with `secrets: inherit` a repo or org secret named `TF_ENV`
 fills it. Prefer Vault.
+
+### kustomize-diff.yml
+
+Permissions: callers grant `contents: read` and `pull-requests: write` (only
+the `comment` job uses it; `render` has no write access and no secrets).
+
+`render` checks out with `fetch-depth: 2` and adds HEAD's first parent as a
+`git worktree` for the base. On `pull_request` HEAD is the merge commit, so
+its first parent is the base the PR was merged onto and the diff is exactly
+what merging changes; `github.event.pull_request.base.sha` can lag behind the
+merge commit's base and would mix base-branch commits into the diff. With
+`base_working_directory`, that repo dir is the base tree instead.
+
+Each `roots` line is searched for `kustomization.yaml`; every dir holding one
+is a root, on either side. Each root is built on both sides with pinned
+kustomize (sha256-checked, like yq and helm), with `--enable-helm` and
+`--helm-kube-version` only when `enable_helm` is set; exec functions and
+alpha plugins stay off. A build that fails or exceeds 5 minutes is retried
+once. yq splits the output into one file per resource,
+`<group>_<kind>_<namespace>_<name>.yaml` (`core` for the core group, empty
+namespace when cluster-scoped), and every `Secret` `data`/`stringData` value is
+replaced by `sha256:` and 12 hex digits of a hash salted per run, so equal
+values still compare equal across base and head. `diff -ruN` then runs per
+root.
+
+The body (a hidden marker, a table of changed and failed roots, one
+`<details>` per changed root with a `diff` block, and the last 20 stderr lines
+of each failed render) goes to the job summary and, with the full
+untruncated `full.diff`, to the `kustomize-diff-<run id>-<key>` artifact
+(1-day retention). Diffs over 65,536 characters are truncated with a pointer
+to that artifact. The result is advisory: a render failure on either side is
+reported and the job stays green; a failed base with a good head shows the
+head as all added. Only a tool download or checksum failure fails `render`.
+
+On `pull_request` from the same repo, `comment` upserts one comment per
+`working_directory` and `roots`, edits only `github-actions[bot]` comments
+not written by a newer run, and runs one at a time per PR. A run with no
+rendered changes updates an existing comment to say so but never creates one.
+It never checks out or runs PR content; posting errors only warn.
+
+| Input | Type | Default | Description |
+|---|---|---|---|
+| `runs_on` | string | `ubuntu-latest` | Runner label |
+| `working_directory` | string | `.` | Directory that `roots` are relative to |
+| `roots` | string | `.` | Newline-separated dirs searched recursively for `kustomization.yaml` |
+| `base_working_directory` | string | `""` | Repo dir used as the base tree; empty uses `working_directory` at HEAD's first parent |
+| `enable_helm` | boolean | `false` | Install helm and pass `--enable-helm` |
+| `helm_kube_version` | string | `""` | With `enable_helm`, `--helm-kube-version`; empty leaves helm's default |
+| `kustomize_version`, `helm_version`, `yq_version` (+ `_sha256`) | string | `5.8.1`, `4.1.4`, `4.53.3` | Tool versions and linux_amd64 checksums; helm only with `enable_helm` |
+| `download_base` | string | `https://github.com` | Base for kustomize and yq `<owner>/<repo>/releases/download/<tag>/<file>`; `https://`, no trailing slash |
+| `helm_download_base` | string | `https://get.helm.sh` | Base for `helm-v<version>-linux-amd64.tar.gz`; `https://`, no trailing slash |
+| `ca_file` | string | `/etc/vault-ca/ca.crt` | Appended to the system bundle, used for the tool downloads, exported as `SSL_CERT_FILE` and `GIT_SSL_CAINFO`; empty skips |
+| `parallelism` | number | `4` | kustomize builds run at once |
+| `timeout_minutes` | number | `20` | `render` job timeout |
+| `comment` | boolean | `true` | On `pull_request`, upsert the PR comment |
+
+```yaml
+# .github/workflows/kustomize-diff.yml
+name: kustomize-diff
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: kustomize-diff-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kustomize:
+    uses: IUCLabs/workflows/.github/workflows/kustomize-diff.yml@v0.4.0
+    permissions:
+      contents: read
+      pull-requests: write
+    with:
+      runs_on: iuclabs-k8s
+      roots: apps/overlays
+      enable_helm: true
+      helm_kube_version: 1.33.7
+      # artifactapi's GitHub and get.helm.sh proxies; reachable from internal runners only
+      download_base: https://artifactapi.k8s.syd1.au.unkin.net/api/v1/remote/github
+      helm_download_base: https://artifactapi.k8s.syd1.au.unkin.net/api/v1/remote/get-helm
+```
 
 ### release-goreleaser.yml
 

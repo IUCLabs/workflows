@@ -1,0 +1,5 @@
+namespace: demo
+resources:
+  - deployment.yaml
+  - service.yaml
+  - clusterrole.yaml
